@@ -1,32 +1,70 @@
 # GPXM
 
-GPXM is a compact, lossless binary container format for GPX files. It preserves the original GPX byte stream exactly while reducing file size using raw DEFLATE compression and CRC-32 integrity verification.
+GPXM is a compact, lossless binary container format for GPX files. It preserves the original GPX byte stream exactly while reducing file size using raw DEFLATE compression (RFC 1951) and CRC-32 (IEEE 802.3) integrity verification.
+
+## Format Overview
+
+Every GPXM 1.0 file starts with a fixed 18-byte big-endian header followed by a raw DEFLATE payload:
+
+| Offset | Size (bytes) | Field | Description |
+| :--- | :--- | :--- | :--- |
+| 0 | 4 | Magic | ASCII `GPXM` (`0x47 0x50 0x58 0x4D`) |
+| 4 | 1 | Version | Format version (`0x01`) |
+| 5 | 1 | Flags | Reserved bitfield (`0x00`) |
+| 6 | 4 | Original Size | Uncompressed GPX byte length (`uint32`) |
+| 10 | 4 | Compressed Size | Raw DEFLATE payload length (`uint32`) |
+| 14 | 4 | Checksum | CRC-32 of the uncompressed GPX bytes (`uint32`) |
+| 18 | *Compressed Size* | Payload | Raw DEFLATE stream |
+
+The full binary format specification is located in [`specification/GPXM-1_0.md`](specification/GPXM-1_0.md).
 
 ## Repository Structure
 
 ```text
 gpxm/
-├── specification/
-│   └── GPXM-1_0.md
-├── gpxm-php/
-│   ├── src/
-│   ├── bin/
-│   │   └── gpxm
-│   ├── autoload.php
-│   ├── README.md
-│   └── LICENSE
+├── specification/   # Format specification (GPXM 1.0)
+├── gpxm-php/        # PHP implementation & CLI
+├── gpxm-js/         # JavaScript (ES Module) implementation
 ├── README.md
 ├── LICENSE
 └── CONTRIBUTING.md
 ```
 
-## Specification
-
-The full binary format specification is located in [`specification/GPXM-1_0.md`](specification/GPXM-1_0.md).
-
 ## Implementations
 
-- **PHP** (`gpxm-php/`): Pure native PHP implementation with zero third-party dependencies, no Composer required, and a built-in CLI tool. See [`gpxm-php/README.md`](gpxm-php/README.md) for usage instructions.
+- **PHP** (`gpxm-php/`): Pure native PHP 8.1+ implementation using `gzdeflate()`, `gzinflate()`, and `crc32()`. Zero third-party dependencies, no Composer required, and a built-in CLI tool sharing the same core library. See [`gpxm-php/README.md`](gpxm-php/README.md).
+- **JavaScript** (`gpxm-js/`): Zero-dependency ES Module using native Web Streams (`CompressionStream` / `DecompressionStream` with `deflate-raw`), `DataView`, and `Uint8Array`. Works in modern browsers, Node.js, Deno, and Bun, with bounded streaming inflation to guard against decompression bombs. See [`gpxm-js/README.md`](gpxm-js/README.md).
+
+## Quick Start
+
+### PHP CLI
+
+```bash
+php gpxm-php/bin/gpxm encode input.gpx output.gpxm
+php gpxm-php/bin/gpxm info output.gpxm
+php gpxm-php/bin/gpxm decode output.gpxm restored.gpx
+```
+
+### JavaScript
+
+```js
+import { GPXM } from './gpxm-js/index.js';
+
+const gpxm = new GPXM();
+const encoded = await gpxm.encode(gpxString);
+const restored = await gpxm.decodeText(encoded);
+```
+
+## Design Goals
+
+- Exact byte-for-byte restoration of the original GPX file
+- Minimal header overhead (18 bytes)
+- Strict validation of magic bytes, version, flags, lengths, and CRC-32 checksum
+- Cross-language interoperability with zero external runtime dependencies
+
+## Contributing
+
+Contributions and new language implementations are welcome. See [`CONTRIBUTING.md`](CONTRIBUTING.md) for guidelines.
 
 ## License
 
