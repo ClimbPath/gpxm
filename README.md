@@ -26,6 +26,7 @@ gpxm/
 ├── gpxm-php/        # PHP implementation & CLI
 ├── gpxm-js/         # JavaScript (ES Module) implementation
 ├── gpxm-py/         # Python implementation & CLI
+├── gpxm-dart/       # Dart implementation (Flutter native)
 ├── README.md
 ├── LICENSE
 └── CONTRIBUTING.md
@@ -36,6 +37,7 @@ gpxm/
 - **PHP** (`gpxm-php/`): Pure native PHP 8.1+ implementation using `gzdeflate()`, `gzinflate()`, and `crc32()`. Zero third-party dependencies, no Composer required, and a built-in CLI tool sharing the same core library. See [`gpxm-php/README.md`](gpxm-php/README.md).
 - **JavaScript** (`gpxm-js/`): Zero-dependency ES Module using native Web Streams (`CompressionStream` / `DecompressionStream` with `deflate-raw`), `DataView`, and `Uint8Array`. Works in modern browsers, Node.js, Deno, and Bun, with bounded streaming inflation to guard against decompression bombs. See [`gpxm-js/README.md`](gpxm-js/README.md).
 - **Python** (`gpxm-py/`): Pure native Python 3.10+ implementation using `zlib`, `struct`, `pathlib`, and `sys`. Zero third-party dependencies, bounded decompression to guard against decompression bombs, and a built-in CLI tool sharing the same core library. See [`gpxm-py/README.md`](gpxm-py/README.md).
+- **Dart** (`gpxm-dart/`): Pure native Dart 3.0+ implementation using `dart:io`, `dart:typed_data`, and `dart:convert`. Zero third-party dependencies, bounded streaming decompression, suitable for Flutter mobile and desktop apps (Android, iOS, macOS, Windows, Linux). See [`gpxm-dart/README.md`](gpxm-dart/README.md).
 
 ## Quick Start
 
@@ -63,6 +65,16 @@ const restored = await gpxm.decodeText(encoded);
 python gpxm-py/bin/gpxm encode input.gpx output.gpxm
 python gpxm-py/bin/gpxm info output.gpxm
 python gpxm-py/bin/gpxm decode output.gpxm restored.gpx
+```
+
+### Dart
+
+```dart
+import 'package:gpxm/gpxm.dart';
+
+final gpxm = Gpxm();
+final encoded = gpxm.encodeText(gpxString);
+final restored = await gpxm.decodeText(encoded);
 ```
 
 ## Design Goals
