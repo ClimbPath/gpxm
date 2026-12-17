@@ -1,0 +1,82 @@
+#!/usr/bin/env php
+<?php
+
+declare(strict_types=1);
+
+require dirname(__DIR__) . '/autoload.php';
+
+use GPXM\Encoder;
+use GPXM\Exceptions\GPXMException;
+use GPXM\GPXM;
+
+function printUsage(): void
+{
+    fwrite(STDERR, "Usage:\n");
+    fwrite(STDERR, "  gpxm encode <input.gpx> <output.gpxm> [level 0-9]\n");
+    fwrite(STDERR, "  gpxm decode <input.gpxm> <output.gpx>\n");
+    fwrite(STDERR, "  gpxm info <input.gpxm>\n");
+}
+
+if ($argc < 3) {
+    printUsage();
+    exit(1);
+}
+
+$command = $argv[1];
+$gpxm = new GPXM();
+
+try {
+    if ($command === 'encode') {
+        if ($argc < 4) {
+            printUsage();
+            exit(1);
+        }
+
+        $level = isset($argv[4]) ? (int) $argv[4] : Encoder::DEFAULT_LEVEL;
+        $header = $gpxm->encodeFile($argv[2], $argv[3], $level);
+        $ratio = $header->originalSize > 0
+            ? ($header->compressedSize / $header->originalSize) * 100
+            : 0.0;
+
+        echo sprintf(
+            "Encoded %d bytes -> %d bytes (%.1f%%, crc32: %08X)\n",
+            $header->originalSize,
+            $header->compressedSize + \GPXM\Header::SIZE,
+            $ratio,
+            $header->checksum
+        );
+        exit(0);
+    }
+
+    if ($command === 'decode') {
+        if ($argc < 4) {
+            printUsage();
+            exit(1);
+        }
+
+        $header = $gpxm->decodeFile($argv[2], $argv[3]);
+        echo sprintf(
+            "Decoded %d bytes (crc32: %08X)\n",
+            $header->originalSize,
+            $header->checksum
+        );
+        exit(0);
+    }
+
+    if ($command === 'info') {
+        $header = $gpxm->inspectFile($argv[2]);
+        echo sprintf("Version:         %d\n", $header->version);
+        echo sprintf("Flags:           0x%02X\n", $header->flags);
+        echo sprintf("Original Size:   %d bytes\n", $header->originalSize);
+        echo sprintf("Compressed Size: %d bytes\n", $header->compressedSize);
+        echo sprintf("Total Size:      %d bytes\n", $header->compressedSize + \GPXM\Header::SIZE);
+        echo sprintf("CRC-32:          %08X\n", $header->checksum);
+        exit(0);
+    }
+
+    printUsage();
+    exit(1);
+} catch (GPXMException $e) {
+    fwrite(STDERR, 'Error: ' . $e->getMessage() . "\n");
+    exit(1);
+}
