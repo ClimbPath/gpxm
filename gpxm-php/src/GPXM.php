@@ -17,9 +17,9 @@ final class GPXM
         $this->decoder = $decoder ?? new Decoder();
     }
 
-    public function encode(string $gpxData, int $level = Encoder::DEFAULT_LEVEL): string
+    public function encode(string $gpxData, int $level = Encoder::DEFAULT_LEVEL, ?Options $options = null): string
     {
-        return $this->encoder->encode($gpxData, $level);
+        return $this->encoder->encode($gpxData, $level, $options);
     }
 
     public function decode(string $gpxmData): string
@@ -32,10 +32,14 @@ final class GPXM
         return $this->decoder->inspect($gpxmData);
     }
 
-    public function encodeFile(string $inputPath, string $outputPath, int $level = Encoder::DEFAULT_LEVEL): Header
-    {
+    public function encodeFile(
+        string $inputPath,
+        string $outputPath,
+        int $level = Encoder::DEFAULT_LEVEL,
+        ?Options $options = null
+    ): Header {
         $data = $this->readFile($inputPath);
-        $encoded = $this->encoder->encode($data, $level);
+        $encoded = $this->encoder->encode($data, $level, $options);
         $this->writeFile($outputPath, $encoded);
 
         return Header::fromBinary($encoded);

@@ -7,14 +7,106 @@ require dirname(__DIR__) . '/autoload.php';
 
 use GPXM\Encoder;
 use GPXM\Exceptions\GPXMException;
+use GPXM\Exceptions\InvalidFormatException;
 use GPXM\GPXM;
+use GPXM\Header;
+use GPXM\Options;
 
 function printUsage(): void
 {
     fwrite(STDERR, "Usage:\n");
-    fwrite(STDERR, "  gpxm encode <input.gpx> <output.gpxm> [level 0-9]\n");
+    fwrite(STDERR, "  gpxm encode <input.gpx> [output.gpxm] [options]\n");
+    fwrite(STDERR, "  gpxm compress <input.gpx> [output.gpxm] [options]\n");
     fwrite(STDERR, "  gpxm decode <input.gpxm> <output.gpx>\n");
-    fwrite(STDERR, "  gpxm info <input.gpxm>\n");
+    fwrite(STDERR, "  gpxm info <input.gpxm>\n\n");
+    fwrite(STDERR, "Options:\n");
+    fwrite(STDERR, "  --preserve           Keep all original GPX bytes (default)\n");
+    fwrite(STDERR, "  --clean              Remove sensor extensions (hr, cadence, power, temperature, sensors)\n");
+    fwrite(STDERR, "  --strip-extensions   Remove all GPX <extensions> elements\n");
+    fwrite(STDERR, "  --remove <list>      Comma-separated: heart-rate,cadence,power,temperature,sensors,vendor\n");
+    fwrite(STDERR, "  --level <0-9>        Compression level (default: 6)\n");
+}
+
+function defaultOutputPath(string $inputPath): string
+{
+    $info = pathinfo($inputPath);
+    $dir = isset($info['dirname']) && $info['dirname'] !== '.' ? $info['dirname'] . DIRECTORY_SEPARATOR : '';
+    return $dir . $info['filename'] . '.gpxm';
+}
+
+function parseRemoveList(string $list, Options $options): void
+{
+    $options->clean = true;
+    $items = array_filter(array_map('trim', explode(',', strtolower($list))));
+
+    foreach ($items as $item) {
+        match ($item) {
+            'heart-rate', 'hr' => $options->removeHeartRate = true,
+            'cadence', 'cad' => $options->removeCadence = true,
+            'power' => $options->removePower = true,
+            'temperature', 'temp' => $options->removeTemperature = true,
+            'sensors' => $options->removeSensors = true,
+            'vendor' => $options->removeVendorMetadata = true,
+            default => throw new InvalidFormatException(sprintf('Unknown remove target: %s', $item)),
+        };
+    }
+}
+
+function parseEncodeArgs(array $args): array
+{
+    $positionals = [];
+    $options = Options::preserve();
+    $level = Encoder::DEFAULT_LEVEL;
+    $count = count($args);
+
+    for ($i = 0; $i < $count; $i++) {
+        $arg = $args[$i];
+
+        if ($arg === '--preserve') {
+            $options = Options::preserve();
+        } elseif ($arg === '--clean') {
+            $options = Options::clean();
+        } elseif ($arg === '--strip-extensions') {
+            $options = Options::stripExtensions();
+        } elseif ($arg === '--remove') {
+            $i++;
+            if (!isset($args[$i])) {
+                throw new InvalidFormatException('Missing value for --remove.');
+            }
+            parseRemoveList($args[$i], $options);
+        } elseif (str_starts_with($arg, '--remove=')) {
+            parseRemoveList(substr($arg, 9), $options);
+        } elseif ($arg === '--level') {
+            $i++;
+            if (!isset($args[$i]) || !ctype_digit($args[$i])) {
+                throw new InvalidFormatException('Compression level must be an integer between 0 and 9.');
+            }
+            $level = (int) $args[$i];
+        } elseif (str_starts_with($arg, '--level=')) {
+            $val = substr($arg, 8);
+            if (!ctype_digit($val)) {
+                throw new InvalidFormatException('Compression level must be an integer between 0 and 9.');
+            }
+            $level = (int) $val;
+        } elseif (str_starts_with($arg, '--')) {
+            throw new InvalidFormatException(sprintf('Unknown option: %s', $arg));
+        } else {
+            $positionals[] = $arg;
+        }
+    }
+
+    if (count($positionals) < 1) {
+        throw new InvalidFormatException('Missing input GPX file path.');
+    }
+
+    $inputPath = $positionals[0];
+    $outputPath = $positionals[1] ?? defaultOutputPath($inputPath);
+
+    if (isset($positionals[2]) && ctype_digit($positionals[2])) {
+        $level = (int) $positionals[2];
+    }
+
+    return [$inputPath, $outputPath, $level, $options];
 }
 
 if ($argc < 3) {
@@ -26,14 +118,9 @@ $command = $argv[1];
 $gpxm = new GPXM();
 
 try {
-    if ($command === 'encode') {
-        if ($argc < 4) {
-            printUsage();
-            exit(1);
-        }
-
-        $level = isset($argv[4]) ? (int) $argv[4] : Encoder::DEFAULT_LEVEL;
-        $header = $gpxm->encodeFile($argv[2], $argv[3], $level);
+    if ($command === 'encode' || $command === 'compress') {
+        [$inputPath, $outputPath, $level, $options] = parseEncodeArgs(array_slice($argv, 2));
+        $header = $gpxm->encodeFile($inputPath, $outputPath, $level, $options);
         $ratio = $header->originalSize > 0
             ? ($header->compressedSize / $header->originalSize) * 100
             : 0.0;
@@ -41,7 +128,7 @@ try {
         echo sprintf(
             "Encoded %d bytes -> %d bytes (%.1f%%, crc32: %08X)\n",
             $header->originalSize,
-            $header->compressedSize + \GPXM\Header::SIZE,
+            $header->compressedSize + Header::SIZE,
             $ratio,
             $header->checksum
         );
@@ -69,7 +156,7 @@ try {
         echo sprintf("Flags:           0x%02X\n", $header->flags);
         echo sprintf("Original Size:   %d bytes\n", $header->originalSize);
         echo sprintf("Compressed Size: %d bytes\n", $header->compressedSize);
-        echo sprintf("Total Size:      %d bytes\n", $header->compressedSize + \GPXM\Header::SIZE);
+        echo sprintf("Total Size:      %d bytes\n", $header->compressedSize + Header::SIZE);
         echo sprintf("CRC-32:          %08X\n", $header->checksum);
         exit(0);
     }

@@ -6,6 +6,7 @@ import 'decoder.dart';
 import 'encoder.dart';
 import 'exceptions.dart';
 import 'header.dart';
+import 'options.dart';
 
 final class Gpxm {
   final Encoder encoder;
@@ -18,12 +19,20 @@ final class Gpxm {
   })  : encoder = encoder ?? const Encoder(),
         decoder = decoder ?? Decoder(maxOutputSize: maxOutputSize);
 
-  Uint8List encodeBytes(Uint8List gpxBytes, {int level = defaultCompressionLevel}) {
-    return encoder.encodeBytes(gpxBytes, level: level);
+  Uint8List encodeBytes(
+    Uint8List gpxBytes, {
+    int level = defaultCompressionLevel,
+    GpxmOptions? options,
+  }) {
+    return encoder.encodeBytes(gpxBytes, level: level, options: options);
   }
 
-  Uint8List encodeText(String gpxText, {int level = defaultCompressionLevel}) {
-    return encoder.encodeText(gpxText, level: level);
+  Uint8List encodeText(
+    String gpxText, {
+    int level = defaultCompressionLevel,
+    GpxmOptions? options,
+  }) {
+    return encoder.encodeText(gpxText, level: level, options: options);
   }
 
   Future<Uint8List> decode(Uint8List gpxmData) {
@@ -43,9 +52,10 @@ final class Gpxm {
     String inputPath,
     String outputPath, {
     int level = defaultCompressionLevel,
+    GpxmOptions? options,
   }) async {
     final data = await _readFile(inputPath);
-    final encoded = encoder.encodeBytes(data, level: level);
+    final encoded = encoder.encodeBytes(data, level: level, options: options);
     await _writeFile(outputPath, encoded);
     return Header.fromBinary(encoded);
   }

@@ -9,8 +9,8 @@ export class GPXM {
         this.decoder = options.decoder ?? new Decoder(options);
     }
 
-    async encode(gpxData) {
-        return this.encoder.encode(gpxData);
+    async encode(gpxData, cleanOptions = null) {
+        return this.encoder.encode(gpxData, cleanOptions);
     }
 
     async decode(gpxmData) {

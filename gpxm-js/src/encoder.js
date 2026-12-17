@@ -1,8 +1,10 @@
 import { crc32 } from './checksum.js';
+import { Cleaner } from './cleaner.js';
 import { CompressionError, InvalidFormatError } from './exceptions.js';
 import { HEADER_SIZE, Header, MAX_UINT32 } from './header.js';
 
 const textEncoder = new TextEncoder();
+const textDecoder = new TextDecoder('utf-8', { fatal: true });
 
 function normalizeInput(input) {
     if (typeof input === 'string') {
@@ -33,8 +35,18 @@ async function deflateRaw(bytes) {
 }
 
 export class Encoder {
-    async encode(gpxData) {
-        const rawBytes = normalizeInput(gpxData);
+    constructor(cleaner = null) {
+        this.cleaner = cleaner ?? new Cleaner();
+    }
+
+    async encode(gpxData, options = null) {
+        let rawBytes = normalizeInput(gpxData);
+
+        if (options !== null && options.shouldClean()) {
+            const xmlText = typeof gpxData === 'string' ? gpxData : textDecoder.decode(rawBytes);
+            const cleaned = this.cleaner.clean(xmlText, options);
+            rawBytes = textEncoder.encode(cleaned);
+        }
 
         if (rawBytes.byteLength > MAX_UINT32) {
             throw new InvalidFormatError('Input GPX data exceeds maximum supported size.');

@@ -4,6 +4,7 @@ from .decoder import DEFAULT_MAX_OUTPUT_SIZE, Decoder
 from .encoder import DEFAULT_LEVEL, Encoder
 from .exceptions import IOErrorGPXM
 from .header import HEADER_SIZE, Header
+from .options import Options
 
 
 class GPXM:
@@ -16,8 +17,13 @@ class GPXM:
         self.encoder = encoder if encoder is not None else Encoder()
         self.decoder = decoder if decoder is not None else Decoder(max_output_size=max_output_size)
 
-    def encode(self, gpx_data: bytes | str, level: int = DEFAULT_LEVEL) -> bytes:
-        return self.encoder.encode(gpx_data, level)
+    def encode(
+        self,
+        gpx_data: bytes | str,
+        level: int = DEFAULT_LEVEL,
+        options: Options | None = None,
+    ) -> bytes:
+        return self.encoder.encode(gpx_data, level, options)
 
     def decode(self, gpxm_data: bytes) -> bytes:
         return self.decoder.decode(gpxm_data)
@@ -28,9 +34,15 @@ class GPXM:
     def inspect(self, gpxm_data: bytes) -> Header:
         return self.decoder.inspect(gpxm_data)
 
-    def encode_file(self, input_path: str | Path, output_path: str | Path, level: int = DEFAULT_LEVEL) -> Header:
+    def encode_file(
+        self,
+        input_path: str | Path,
+        output_path: str | Path,
+        level: int = DEFAULT_LEVEL,
+        options: Options | None = None,
+    ) -> Header:
         data = self._read_file(Path(input_path))
-        encoded = self.encoder.encode(data, level)
+        encoded = self.encoder.encode(data, level, options)
         self._write_file(Path(output_path), encoded)
         return Header.from_binary(encoded)
 

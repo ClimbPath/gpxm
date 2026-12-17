@@ -4,14 +4,98 @@ import sys
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from gpxm import DEFAULT_LEVEL, GPXM, GPXMError, HEADER_SIZE
+from gpxm import DEFAULT_LEVEL, GPXM, GPXMError, HEADER_SIZE, InvalidFormatError, Options
 
 
 def print_usage() -> None:
     print("Usage:", file=sys.stderr)
-    print("  gpxm encode <input.gpx> <output.gpxm> [level 0-9]", file=sys.stderr)
+    print("  gpxm encode <input.gpx> [output.gpxm] [options]", file=sys.stderr)
+    print("  gpxm compress <input.gpx> [output.gpxm] [options]", file=sys.stderr)
     print("  gpxm decode <input.gpxm> <output.gpx>", file=sys.stderr)
-    print("  gpxm info <input.gpxm>", file=sys.stderr)
+    print("  gpxm info <input.gpxm>\n", file=sys.stderr)
+    print("Options:", file=sys.stderr)
+    print("  --preserve           Keep all original GPX bytes (default)", file=sys.stderr)
+    print("  --clean              Remove sensor extensions (hr, cadence, power, temperature, sensors)", file=sys.stderr)
+    print("  --strip-extensions   Remove all GPX <extensions> elements", file=sys.stderr)
+    print("  --remove <list>      Comma-separated: heart-rate,cadence,power,temperature,sensors,vendor", file=sys.stderr)
+    print("  --level <0-9>        Compression level (default: 6)", file=sys.stderr)
+
+
+def default_output_path(input_path: str) -> str:
+    path = Path(input_path)
+    return str(path.with_suffix(".gpxm"))
+
+
+def parse_remove_list(value: str, options: Options) -> None:
+    options.clean = True
+    items = [item.strip().lower() for item in value.split(",") if item.strip()]
+
+    for item in items:
+        if item in ("heart-rate", "hr"):
+            options.remove_heart_rate = True
+        elif item in ("cadence", "cad"):
+            options.remove_cadence = True
+        elif item == "power":
+            options.remove_power = True
+        elif item in ("temperature", "temp"):
+            options.remove_temperature = True
+        elif item == "sensors":
+            options.remove_sensors = True
+        elif item == "vendor":
+            options.remove_vendor_metadata = True
+        else:
+            raise InvalidFormatError(f"Unknown remove target: {item}")
+
+
+def parse_encode_args(args: list[str]) -> tuple[str, str, int, Options]:
+    positionals: list[str] = []
+    options = Options.preserve()
+    level = DEFAULT_LEVEL
+    index = 0
+
+    while index < len(args):
+        arg = args[index]
+
+        if arg == "--preserve":
+            options = Options.preserve()
+        elif arg == "--clean":
+            options = Options.clean_default()
+        elif arg == "--strip-extensions":
+            options = Options.strip_all_extensions()
+        elif arg == "--remove":
+            index += 1
+            if index >= len(args):
+                raise InvalidFormatError("Missing value for --remove.")
+            parse_remove_list(args[index], options)
+        elif arg.startswith("--remove="):
+            parse_remove_list(arg[9:], options)
+        elif arg == "--level":
+            index += 1
+            if index >= len(args) or not args[index].isdigit():
+                raise InvalidFormatError("Compression level must be an integer between 0 and 9.")
+            level = int(args[index])
+        elif arg.startswith("--level="):
+            val = arg[8:]
+            if not val.isdigit():
+                raise InvalidFormatError("Compression level must be an integer between 0 and 9.")
+            level = int(val)
+        elif arg.startswith("--"):
+            raise InvalidFormatError(f"Unknown option: {arg}")
+        else:
+            positionals.append(arg)
+
+        index += 1
+
+    if not positionals:
+        raise InvalidFormatError("Missing input GPX file path.")
+
+    input_path = positionals[0]
+    output_path = positionals[1] if len(positionals) >= 2 else default_output_path(input_path)
+
+    if len(positionals) >= 3 and positionals[2].isdigit():
+        level = int(positionals[2])
+
+    return input_path, output_path, level, options
 
 
 def main(argv: list[str]) -> int:
@@ -23,18 +107,9 @@ def main(argv: list[str]) -> int:
     gpxm = GPXM()
 
     try:
-        if command == "encode":
-            if len(argv) < 4:
-                print_usage()
-                return 1
-            level = DEFAULT_LEVEL
-            if len(argv) >= 5:
-                try:
-                    level = int(argv[4])
-                except ValueError:
-                    print("Error: Compression level must be an integer between 0 and 9.", file=sys.stderr)
-                    return 1
-            header = gpxm.encode_file(argv[2], argv[3], level)
+        if command in ("encode", "compress"):
+            input_path, output_path, level, options = parse_encode_args(argv[2:])
+            header = gpxm.encode_file(input_path, output_path, level, options)
             ratio = (header.compressed_size / header.original_size) * 100 if header.original_size > 0 else 0.0
             print(
                 f"Encoded {header.original_size} bytes -> {header.compressed_size + HEADER_SIZE} bytes "
