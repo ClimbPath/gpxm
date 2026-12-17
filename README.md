@@ -41,12 +41,28 @@ gpxm/
 
 ## Quick Start
 
-### PHP CLI
+### PHP
+
+**CLI:**
 
 ```bash
 php gpxm-php/bin/gpxm encode input.gpx output.gpxm
 php gpxm-php/bin/gpxm info output.gpxm
 php gpxm-php/bin/gpxm decode output.gpxm restored.gpx
+```
+
+**Library:**
+
+```php
+<?php
+
+require __DIR__ . '/gpxm-php/autoload.php';
+
+use GPXM\GPXM;
+
+$gpxm = new GPXM();
+$gpxm->encodeFile('input.gpx', 'output.gpxm');
+$gpxm->decodeFile('output.gpxm', 'restored.gpx');
 ```
 
 ### JavaScript
@@ -59,12 +75,24 @@ const encoded = await gpxm.encode(gpxString);
 const restored = await gpxm.decodeText(encoded);
 ```
 
-### Python CLI
+### Python
+
+**CLI:**
 
 ```bash
 python gpxm-py/bin/gpxm encode input.gpx output.gpxm
 python gpxm-py/bin/gpxm info output.gpxm
 python gpxm-py/bin/gpxm decode output.gpxm restored.gpx
+```
+
+**Library:**
+
+```python
+from gpxm import GPXM
+
+gpxm = GPXM()
+gpxm.encode_file("input.gpx", "output.gpxm")
+gpxm.decode_file("output.gpxm", "restored.gpx")
 ```
 
 ### Dart
