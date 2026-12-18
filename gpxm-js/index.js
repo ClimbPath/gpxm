@@ -19,5 +19,5 @@ export {
   HEADER_VERSION_2,
   Header,
   MAX_UINT32,
-} from './header.js';
-export { Options } from './options.js';
+} from './src/header.js';
+export { Options } from './src/options.js';
