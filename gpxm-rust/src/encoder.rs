@@ -1,18 +1,24 @@
-use std::io::Write;
-
-use flate2::write::DeflateEncoder;
-use flate2::Compression;
+use miniz_oxide::deflate::compress_to_vec;
 
 use crate::checksum::crc32;
+use crate::cleaner::clean_gpx;
 use crate::delta::{encode_track, parse_gpx};
 use crate::error::{GpxmError, Result};
 use crate::header::{Header, DEFAULT_FLAGS, HEADER_SIZE, MAX_UINT32, VERSION_1, VERSION_2};
+use crate::options::Options;
 
 pub const DEFAULT_LEVEL: u32 = 6;
 
-pub fn encode(gpx_bytes: &[u8], level: u32) -> Result<Vec<u8>> {
+pub fn encode(gpx_bytes: &[u8], level: u32, opts: &Options) -> Result<Vec<u8>> {
     assert_valid_level(level)?;
-    compress_and_pack(gpx_bytes, level, VERSION_1, DEFAULT_FLAGS)
+    let cleaned;
+    let payload_input = if opts.should_clean() {
+        cleaned = clean_gpx(gpx_bytes, opts)?;
+        cleaned.as_slice()
+    } else {
+        gpx_bytes
+    };
+    compress_and_pack(payload_input, level, VERSION_1, DEFAULT_FLAGS)
 }
 
 pub fn encode_v2(gpx_bytes: &[u8], level: u32, include_sensors: bool) -> Result<Vec<u8>> {
@@ -30,13 +36,7 @@ fn compress_and_pack(payload_input: &[u8], level: u32, version: u8, flags: u8) -
             "input data exceeds maximum supported size".to_string(),
         ));
     }
-    let mut encoder = DeflateEncoder::new(Vec::new(), Compression::new(level));
-    encoder
-        .write_all(payload_input)
-        .map_err(|_| GpxmError::Compression("failed to deflate payload data".to_string()))?;
-    let compressed = encoder
-        .finish()
-        .map_err(|_| GpxmError::Compression("failed to finish deflate stream".to_string()))?;
+    let compressed = compress_to_vec(payload_input, level as u8);
     if compressed.len() > MAX_UINT32 {
         return Err(GpxmError::InvalidFormat(
             "compressed payload exceeds maximum supported size".to_string(),

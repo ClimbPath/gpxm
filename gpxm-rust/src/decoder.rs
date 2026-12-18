@@ -1,6 +1,4 @@
-use std::io::Read;
-
-use flate2::read::DeflateDecoder;
+use miniz_oxide::inflate::decompress_to_vec_with_limit;
 
 use crate::checksum::crc32;
 use crate::delta::{build_gpx_xml, decode_track, parse_gpx, Track};
@@ -27,11 +25,7 @@ pub fn decode_raw(gpxm_data: &[u8], max_output_size: u32) -> Result<(Header, Vec
         ));
     }
     let payload = &gpxm_data[HEADER_SIZE..HEADER_SIZE + header.compressed_size as usize];
-    let decoder = DeflateDecoder::new(payload);
-    let mut decompressed = Vec::with_capacity(header.original_size as usize);
-    decoder
-        .take(header.original_size as u64 + 1)
-        .read_to_end(&mut decompressed)
+    let decompressed = decompress_to_vec_with_limit(payload, header.original_size as usize)
         .map_err(|_| GpxmError::Compression("failed to inflate GPXM payload".to_string()))?;
     if decompressed.len() != header.original_size as usize {
         return Err(GpxmError::InvalidFormat(

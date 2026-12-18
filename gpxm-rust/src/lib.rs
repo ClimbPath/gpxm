@@ -1,10 +1,12 @@
 pub mod checksum;
+pub mod cleaner;
 pub mod decoder;
 pub mod delta;
 pub mod encoder;
 pub mod error;
 pub mod exporter;
 pub mod header;
+pub mod options;
 pub mod varint;
 
 pub use decoder::DEFAULT_MAX_OUTPUT_SIZE;
@@ -14,6 +16,7 @@ pub use header::{
     Header, DEFAULT_FLAGS, FLAG_DELTA, FLAG_ELE, FLAG_SENSORS, FLAG_TIME, HEADER_MAGIC,
     HEADER_SIZE, VERSION_1, VERSION_2,
 };
+pub use options::Options;
 
 pub struct Gpxm {
     max_output_size: u32,
@@ -30,8 +33,8 @@ impl Gpxm {
         Self { max_output_size }
     }
 
-    pub fn encode(&self, gpx_data: &[u8], level: u32) -> Result<Vec<u8>> {
-        encoder::encode(gpx_data, level)
+    pub fn encode(&self, gpx_data: &[u8], level: u32, opts: &Options) -> Result<Vec<u8>> {
+        encoder::encode(gpx_data, level, opts)
     }
 
     pub fn encode_v2(&self, gpx_data: &[u8], level: u32, include_sensors: bool) -> Result<Vec<u8>> {
