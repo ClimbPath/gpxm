@@ -40,11 +40,13 @@ Total header size: **18 bytes**.
 
 - Method: Raw DEFLATE (RFC 1951) without zlib or gzip wrappers.
 - Default compression level: `6` (valid range: `0`–`9`).
-- Standard-library mappings:
+- Compression mappings:
   - **PHP:** `gzdeflate()` / `gzinflate()`
   - **JavaScript:** `CompressionStream('deflate-raw')` / `DecompressionStream('deflate-raw')` (uses the runtime engine's default level; no level parameter is exposed by the Web API)
   - **Python:** `zlib.compressobj(level, zlib.DEFLATED, -zlib.MAX_WBITS)` / `zlib.decompressobj(-zlib.MAX_WBITS)`
   - **Dart:** `ZLibEncoder(raw: true, level: level)` / `ZLibDecoder(raw: true)`
+  - **Go:** `compress/flate` (`flate.NewWriter()` / `flate.NewReader()`)
+  - **Rust:** `flate2` (`DeflateEncoder` / `DeflateDecoder`, raw DEFLATE)
 
 ## GPXM 1.0 Payload & Optional Cleaning
 

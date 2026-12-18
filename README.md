@@ -33,7 +33,7 @@ Real-world sample exported from Garmin with default settings (**cycling, 102 km 
 
 ## Cleaning Modes (GPXM 1.0)
 
-All implementations support optional namespace-aware GPX cleaning before compression in GPXM 1.0. Filtering inspects XML namespaces and element structure rather than tag names alone (supporting GPX 1.0/1.1, Garmin `TrackPointExtension` v1/v2, `PowerExtension` v1, `GpxExtensions` v3, and Cluetrust `gpxdata`), and removes empty wrapper elements automatically.
+PHP, JavaScript, Python, Dart, and Go implementations support optional namespace-aware GPX cleaning before compression in GPXM 1.0 (Rust currently operates in `preserve` mode). Filtering inspects XML namespaces and element structure rather than tag names alone (supporting GPX 1.0/1.1, Garmin `TrackPointExtension` v1/v2, `PowerExtension` v1, `GpxExtensions` v3, and Cluetrust `gpxdata`), and removes empty wrapper elements automatically where applicable.
 
 - **`preserve` (default):** Keeps all original GPX bytes untouched without parsing XML.
 - **`clean`:** Removes sensor extensions (heart rate, cadence, power, temperature, and other sensor fields) while keeping GPS coordinates, elevation, timestamps, and track metadata.
@@ -50,6 +50,8 @@ gpxm/
 ├── gpxm-js/         # JavaScript (ES Module) implementation
 ├── gpxm-py/         # Python implementation & CLI
 ├── gpxm-dart/       # Dart implementation (Flutter native)
+├── gpxm-go/         # Go implementation & CLI
+├── gpxm-rust/       # Rust implementation & CLI
 ├── VERSION.md       # Current version and changelog
 ├── README.md
 ├── LICENSE
@@ -58,12 +60,14 @@ gpxm/
 
 ## Implementations
 
-All four implementations support **GPXM 1.0 and 2.0**, automatic version detection on decode, v1-to-v2 upgrading (`upgrade`), integrity verification (`verify`), and direct exports (**GeoJSON**, **Encoded Polyline**, **CSV**):
+All six implementations support **GPXM 1.0 and 2.0**, automatic version detection on decode, v1-to-v2 upgrading (`upgrade`), integrity verification (`verify`), and direct exports (**GeoJSON**, **Encoded Polyline**, **CSV**):
 
 - **PHP** (`gpxm-php/`): Pure native PHP 8.1+ implementation using `gzdeflate()`, `gzinflate()`, `crc32()`, and `DOMDocument`. Zero third-party dependencies, no Composer required, and a built-in CLI tool sharing the same core library. See [`gpxm-php/README.md`](gpxm-php/README.md).
 - **JavaScript** (`gpxm-js/`): Zero-dependency ES Module using native Web APIs (`CompressionStream` / `DecompressionStream` with `deflate-raw`, `DataView`, `Uint8Array`, `BigInt`, `DOMParser`, `XMLSerializer`). Works in modern browsers, Node.js, Deno, and Bun, with bounded streaming inflation. See [`gpxm-js/README.md`](gpxm-js/README.md).
 - **Python** (`gpxm-py/`): Pure native Python 3.10+ implementation using `zlib`, `struct`, `json`, `datetime`, `pathlib`, `sys`, and `xml.dom.minidom`. Zero third-party dependencies, bounded decompression, and a built-in CLI tool sharing the same core library. See [`gpxm-py/README.md`](gpxm-py/README.md).
 - **Dart** (`gpxm-dart/`): Pure native Dart 3.0+ implementation using `dart:io`, `dart:typed_data`, `dart:convert`, `dart:async`, and built-in XML parsing/cleaning. Zero third-party dependencies, bounded streaming decompression, suitable for Flutter mobile and desktop apps (Android, iOS, macOS, Windows, Linux). See [`gpxm-dart/README.md`](gpxm-dart/README.md).
+- **Go** (`gpxm-go/`): Pure native Go 1.22+ implementation using `compress/flate`, `hash/crc32`, `encoding/binary`, `encoding/xml`, and `encoding/json`. Zero third-party dependencies, compiles to a single standalone CLI binary with shared core library. See [`gpxm-go/README.md`](gpxm-go/README.md).
+- **Rust** (`gpxm-rust/`): Fast native Rust (Edition 2021) library and CLI using `flate2` for raw DEFLATE and pure Rust for CRC-32, varint, XML parsing, and exports. Supports GPXM 1.0 (`preserve` mode) and GPXM 2.0. See [`gpxm-rust/README.md`](gpxm-rust/README.md).
 
 ## Quick Start
 
@@ -145,6 +149,30 @@ final geoJson = await gpxm.toGeoJson(encoded);
 final restored = await gpxm.decodeText(encoded);
 ```
 
+### Go
+
+```bash
+go build -o gpxm ./gpxm-go/cmd/gpxm
+./gpxm compress input.gpx output.gpxm --v2
+./gpxm upgrade old_v1.gpxm new_v2.gpxm
+./gpxm verify output.gpxm
+./gpxm info output.gpxm --json
+./gpxm export geojson output.gpxm
+./gpxm decode output.gpxm restored.gpx
+```
+
+### Rust
+
+```bash
+cargo build --release --manifest-path gpxm-rust/Cargo.toml
+./gpxm-rust/target/release/gpxm compress input.gpx output.gpxm --v2
+./gpxm-rust/target/release/gpxm upgrade old_v1.gpxm new_v2.gpxm
+./gpxm-rust/target/release/gpxm verify output.gpxm
+./gpxm-rust/target/release/gpxm info output.gpxm --json
+./gpxm-rust/target/release/gpxm export geojson output.gpxm
+./gpxm-rust/target/release/gpxm decode output.gpxm restored.gpx
+```
+
 ## Design Goals
 
 - Exact byte-for-byte restoration of the original GPX file in GPXM 1.0 `preserve` mode
@@ -152,7 +180,7 @@ final restored = await gpxm.decodeText(encoded);
 - Automatic backward compatibility and seamless upgrading from GPXM 1.0 to 2.0
 - Direct export to GeoJSON, Encoded Polyline, and CSV without external libraries
 - Minimal header overhead (18 bytes) and strict CRC-32 / bounds validation
-- Cross-language interoperability with zero external runtime dependencies
+- Cross-language interoperability with minimal or zero external runtime dependencies
 
 ## Contributing
 

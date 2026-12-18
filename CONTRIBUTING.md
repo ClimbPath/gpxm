@@ -6,7 +6,7 @@ Thank you for considering contributing to GPXM.
 
 - Keep implementations simple, fast, reliable, and cross-platform.
 - Avoid unnecessary abstractions, frameworks, and third-party runtime dependencies.
-- Keep language-specific implementations isolated in their own top-level directories (for example, `gpxm-php/`, `gpxm-js/`, `gpxm-py/`, and `gpxm-dart/`).
+- Keep language-specific implementations isolated in their own top-level directories (for example, `gpxm-php/`, `gpxm-js/`, `gpxm-py/`, `gpxm-dart/`, `gpxm-go/`, and `gpxm-rust/`).
 - Follow the formats defined in [`specification/GPXM-1_0.md`](specification/GPXM-1_0.md) and [`specification/GPXM-2_0.md`](specification/GPXM-2_0.md) strictly so files encoded in one language decode cleanly in another.
 - Preserve backward compatibility: decoders supporting GPXM 2.0 must continue to decode GPXM 1.0 containers automatically.
 - Do not add a `.gitignore` file to the repository.

@@ -1,0 +1,140 @@
+# GPXM for Rust
+
+Fast native Rust implementation (library and CLI) of the GPXM 1.0 and 2.0 binary container formats.
+
+- Minimal dependencies (`flate2` only for raw DEFLATE)
+- Pure Rust CRC-32, LEB128 varint, ZigZag, XML parser/serializer, and exporters
+- Bounded decompression to protect against decompression bombs
+- Backward-compatible support for GPXM 1.0 (`preserve` mode) and GPXM 2.0 (columnar delta encoding)
+- Direct export to GeoJSON, Encoded Polyline, and CSV
+
+## Requirements
+
+- Rust `1.70+` (Edition `2021`) and Cargo
+
+## Structure
+
+```text
+gpxm-rust/
+├── src/
+│   ├── lib.rs
+│   ├── main.rs
+│   ├── encoder.rs
+│   ├── decoder.rs
+│   ├── header.rs
+│   ├── checksum.rs
+│   ├── varint.rs
+│   ├── delta.rs
+│   ├── exporter.rs
+│   └── error.rs
+├── Cargo.toml
+├── Cargo.lock
+└── README.md
+```
+
+## Format Versions
+
+| Feature | GPXM 1.0 (default) | GPXM 2.0 (`--v2`) |
+| :--- | :--- | :--- |
+| Header | 18 bytes (`version = 0x01`, `flags = 0x00`) | 18 bytes (`version = 0x02`, bitfield `flags`) |
+| Payload | Raw XML bytes (compressed with raw DEFLATE) | Columnar (SoA) Delta + ZigZag + Varint (compressed with raw DEFLATE) |
+| Byte-for-byte XML restoration | Yes | No (rebuilds valid GPX 1.1 XML from numeric columns) |
+| Optional sensor data | Preserved in raw XML | Included via `--with-sensors` / `include_sensors = true` |
+| Automatic detection on decode | Yes | Yes |
+
+### GPXM 2.0 Header Flags
+
+- `0x01` (`FLAG_DELTA`): Delta-encoded binary payload
+- `0x02` (`FLAG_ELE`): Includes elevation column (`ele`)
+- `0x04` (`FLAG_TIME`): Includes timestamp column (`time`)
+- `0x08` (`FLAG_SENSORS`): Includes sensor columns (`hr`, `cad`, `power`, `atemp`)
+
+## Library Usage
+
+```rust
+use std::fs;
+use gpxm::{Gpxm, DEFAULT_LEVEL};
+
+fn main() -> gpxm::Result<()> {
+    let client = Gpxm::default();
+    let gpx = fs::read("input.gpx").expect("failed to read input");
+
+    let v1 = client.encode(&gpx, DEFAULT_LEVEL)?;
+    let v2 = client.encode_v2(&gpx, DEFAULT_LEVEL, false)?;
+    let upgraded = client.upgrade(&v1, DEFAULT_LEVEL, false)?;
+
+    let header = client.verify(&v2)?;
+    println!("Verified v{}, CRC-32: {:08X}", header.version, header.checksum);
+
+    let geojson = client.to_geojson(&v2)?;
+    let polyline = client.to_polyline(&v2)?;
+    let csv = client.to_csv(&v2)?;
+    let restored = client.decode(&upgraded)?;
+
+    fs::write("output.geojson", geojson).expect("failed to write geojson");
+    fs::write("output.txt", polyline).expect("failed to write polyline");
+    fs::write("output.csv", csv).expect("failed to write csv");
+    fs::write("restored.gpx", restored).expect("failed to write gpx");
+
+    Ok(())
+}
+```
+
+`DEFAULT_MAX_OUTPUT_SIZE` is `67_108_864` bytes (64 MiB), and `DEFAULT_LEVEL` is `6` (valid range: `0`–`9`).
+
+## CLI Usage
+
+Build in release mode:
+
+```bash
+cd gpxm-rust
+cargo build --release
+```
+
+The compiled binary is available at `target/release/gpxm` (or `target\release\gpxm.exe` on Windows).
+
+Commands:
+
+```bash
+./target/release/gpxm encode <input.gpx> [output.gpxm] [--v2] [--with-sensors] [--level <0-9>]
+./target/release/gpxm compress <input.gpx> [output.gpxm] [--v2] [--with-sensors] [--level <0-9>]
+./target/release/gpxm upgrade <input.gpxm> [output.gpxm] [--with-sensors] [--level <0-9>]
+./target/release/gpxm decode <input.gpxm> <output.gpx>
+./target/release/gpxm export <geojson|polyline|csv> <input.gpxm> [output]
+./target/release/gpxm verify <input.gpxm>
+./target/release/gpxm info <input.gpxm> [--json]
+```
+
+If `[output.gpxm]` is omitted for `encode` or `compress`, the output file is written next to the input file with the `.gpxm` extension. For `upgrade`, the default extension is `.v2.gpxm`. For `export`, the default extension matches the format (`.geojson`, `.csv`, or `.txt` for `polyline`).
+
+### Options
+
+- `--v2`: Encode using GPXM 2.0 delta binary format
+- `--version <1|2>`: Select format version (default: `1`)
+- `--with-sensors`: Include sensor columns (`hr`, `cad`, `power`, `atemp`) in GPXM 2.0
+- `--level <0-9>`: Compression level (default: `6`)
+- `--json`: Output `info` as JSON
+
+### Examples
+
+```bash
+./target/release/gpxm compress route.gpx route_v2.gpxm --v2
+./target/release/gpxm compress route.gpx route_v2_sensors.gpxm --v2 --with-sensors
+./target/release/gpxm upgrade route_v1.gpxm route_v2.gpxm
+./target/release/gpxm verify route_v2.gpxm
+./target/release/gpxm info route_v2.gpxm --json
+./target/release/gpxm export geojson route_v2.gpxm
+./target/release/gpxm decode route_v2.gpxm restored.gpx
+```
+
+## Error Handling
+
+All operations return `gpxm::Result<T>` with variants of `GpxmError`:
+
+- `GpxmError::InvalidFormat`: invalid header, magic bytes, version, flags, payload length, compression level, size limit violation, checksum mismatch, invalid UTF-8 input, XML parsing error (including non-`<gpx>` root in v2), malformed varint/delta stream, trailing bytes, or unsupported export format
+- `GpxmError::Compression`: failure during raw DEFLATE encoding or decoding
+- `GpxmError::Io`: file read or write failure
+
+## License
+
+See the root [`LICENSE`](../LICENSE) file for details.
