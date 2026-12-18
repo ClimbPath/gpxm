@@ -1,50 +1,56 @@
 # GPXM
 
-GPXM is a compact, lossless binary container format for GPX files. It preserves the original GPX byte stream exactly while reducing file size using raw DEFLATE compression (RFC 1951) and CRC-32 (IEEE 802.3) integrity verification.
+GPXM is a compact binary container format for GPX files. It uses raw DEFLATE compression (RFC 1951) and CRC-32 (IEEE 802.3) integrity verification across two backward-compatible versions:
+
+- **GPXM 1.0 (`0x01`):** Lossless raw XML container (preserves the original GPX byte stream exactly).
+- **GPXM 2.0 (`0x02`):** Columnar (SoA) binary delta-encoded container optimized for maximum compression and fast reconstruction.
 
 ## Format Overview
 
-Every GPXM 1.0 file starts with a fixed 18-byte big-endian header followed by a raw DEFLATE payload:
+Every GPXM file starts with a fixed 18-byte big-endian header followed by a raw DEFLATE payload:
 
 | Offset | Size (bytes) | Field | Description |
 | :--- | :--- | :--- | :--- |
 | 0 | 4 | Magic | ASCII `GPXM` (`0x47 0x50 0x58 0x4D`) |
-| 4 | 1 | Version | Format version (`0x01`) |
-| 5 | 1 | Flags | Reserved bitfield (`0x00`) |
-| 6 | 4 | Original Size | Uncompressed GPX byte length (`uint32`) |
-| 10 | 4 | Compressed Size | Raw DEFLATE payload length (`uint32`) |
-| 14 | 4 | Checksum | CRC-32 of the uncompressed GPX bytes (`uint32`) |
+| 4 | 1 | Version | Format version (`0x01` for 1.0, `0x02` for 2.0) |
+| 5 | 1 | Flags | `0x00` in 1.0; bitfield in 2.0 (`0x01` delta, `0x02` ele, `0x04` time, `0x08` sensors) |
+| 6 | 4 | Original Size | Uncompressed payload length in bytes (`uint32`) |
+| 10 | 4 | Compressed Size | Raw DEFLATE payload length in bytes (`uint32`) |
+| 14 | 4 | Checksum | CRC-32 of the uncompressed payload bytes (`uint32`) |
 | 18 | *Compressed Size* | Payload | Raw DEFLATE stream |
 
-The full binary format specification is located in [`specification/GPXM-1_0.md`](specification/GPXM-1_0.md).
+The full binary format specifications are located in [`specification/GPXM-1_0.md`](specification/GPXM-1_0.md) and [`specification/GPXM-2_0.md`](specification/GPXM-2_0.md).
 
 ## Compression Example
 
-Real-world sample exported from Garmin (**run, 5.5 km / 23:45 min**):
+Real-world sample exported from Garmin with default settings (**cycling, 102 km / 4:45 h**):
 
 | Stage | File Size | Size Reduction | Share of Original |
 | :--- | :--- | :--- | :--- |
-| Original `.gpx` (exported from Garmin) | 513 KB | — | 100.0% |
-| GPXM (`preserve` mode) | 47.7 KB | -90.7% | 9.3% |
-| GPXM (`clean` mode) | 41.7 KB | -91.9% | 8.1% |
+| Original `.gpx` (exported from Garmin) | 6.19 MB | — | 100.0% |
+| GPXM 1.0 (default `preserve` mode) | 512 KB | -91.7% | 8.3% |
+| GPXM 2.0 (default delta binary mode) | 56.3 KB | -99.1% | 0.9% |
 
-## Cleaning Modes
+## Cleaning Modes (GPXM 1.0)
 
-All implementations support optional namespace-aware GPX cleaning before compression. Filtering inspects XML namespaces and element structure rather than tag names alone (supporting GPX 1.0/1.1, Garmin `TrackPointExtension` v1/v2, `PowerExtension` v1, `GpxExtensions` v3, and Cluetrust `gpxdata`), and removes empty wrapper elements automatically.
+All implementations support optional namespace-aware GPX cleaning before compression in GPXM 1.0. Filtering inspects XML namespaces and element structure rather than tag names alone (supporting GPX 1.0/1.1, Garmin `TrackPointExtension` v1/v2, `PowerExtension` v1, `GpxExtensions` v3, and Cluetrust `gpxdata`), and removes empty wrapper elements automatically.
 
 - **`preserve` (default):** Keeps all original GPX bytes untouched without parsing XML.
 - **`clean`:** Removes sensor extensions (heart rate, cadence, power, temperature, and other sensor fields) while keeping GPS coordinates, elevation, timestamps, and track metadata.
 - **`custom` / `strip-extensions`:** Selectively remove specific targets (including Garmin vendor metadata) or strip all `<extensions>` elements.
 
+In **GPXM 2.0**, sensor columns (`hr`, `cad`, `power`, `atemp`) are excluded by default and can be enabled via `--with-sensors` (or `includeSensors` / `include_sensors`).
+
 ## Repository Structure
 
 ```text
 gpxm/
-├── specification/   # Format specification (GPXM 1.0)
+├── specification/   # Format specifications (GPXM-1_0.md, GPXM-2_0.md)
 ├── gpxm-php/        # PHP implementation & CLI
 ├── gpxm-js/         # JavaScript (ES Module) implementation
 ├── gpxm-py/         # Python implementation & CLI
 ├── gpxm-dart/       # Dart implementation (Flutter native)
+├── VERSION.md       # Current version and changelog
 ├── README.md
 ├── LICENSE
 └── CONTRIBUTING.md
@@ -52,10 +58,12 @@ gpxm/
 
 ## Implementations
 
-- **PHP** (`gpxm-php/`): Pure native PHP 8.1+ implementation using `gzdeflate()`, `gzinflate()`, `crc32()`, and `DOMDocument`. Zero third-party dependencies, no Composer required, optional GPX cleaning, and a built-in CLI tool sharing the same core library. See [`gpxm-php/README.md`](gpxm-php/README.md).
-- **JavaScript** (`gpxm-js/`): Zero-dependency ES Module using native Web APIs (`CompressionStream` / `DecompressionStream` with `deflate-raw`, `DataView`, `Uint8Array`, `DOMParser`, `XMLSerializer`). Works in modern browsers, Node.js, Deno, and Bun, with bounded streaming inflation and optional GPX cleaning. See [`gpxm-js/README.md`](gpxm-js/README.md).
-- **Python** (`gpxm-py/`): Pure native Python 3.10+ implementation using `zlib`, `struct`, `pathlib`, `sys`, and `xml.dom.minidom`. Zero third-party dependencies, bounded decompression, optional GPX cleaning, and a built-in CLI tool sharing the same core library. See [`gpxm-py/README.md`](gpxm-py/README.md).
-- **Dart** (`gpxm-dart/`): Pure native Dart 3.0+ implementation using `dart:io`, `dart:typed_data`, `dart:convert`, and a built-in namespace-aware XML cleaner. Zero third-party dependencies, bounded streaming decompression, suitable for Flutter mobile and desktop apps (Android, iOS, macOS, Windows, Linux). See [`gpxm-dart/README.md`](gpxm-dart/README.md).
+All four implementations support **GPXM 1.0 and 2.0**, automatic version detection on decode, v1-to-v2 upgrading (`upgrade`), integrity verification (`verify`), and direct exports (**GeoJSON**, **Encoded Polyline**, **CSV**):
+
+- **PHP** (`gpxm-php/`): Pure native PHP 8.1+ implementation using `gzdeflate()`, `gzinflate()`, `crc32()`, and `DOMDocument`. Zero third-party dependencies, no Composer required, and a built-in CLI tool sharing the same core library. See [`gpxm-php/README.md`](gpxm-php/README.md).
+- **JavaScript** (`gpxm-js/`): Zero-dependency ES Module using native Web APIs (`CompressionStream` / `DecompressionStream` with `deflate-raw`, `DataView`, `Uint8Array`, `BigInt`, `DOMParser`, `XMLSerializer`). Works in modern browsers, Node.js, Deno, and Bun, with bounded streaming inflation. See [`gpxm-js/README.md`](gpxm-js/README.md).
+- **Python** (`gpxm-py/`): Pure native Python 3.10+ implementation using `zlib`, `struct`, `json`, `datetime`, `pathlib`, `sys`, and `xml.dom.minidom`. Zero third-party dependencies, bounded decompression, and a built-in CLI tool sharing the same core library. See [`gpxm-py/README.md`](gpxm-py/README.md).
+- **Dart** (`gpxm-dart/`): Pure native Dart 3.0+ implementation using `dart:io`, `dart:typed_data`, `dart:convert`, `dart:async`, and built-in XML parsing/cleaning. Zero third-party dependencies, bounded streaming decompression, suitable for Flutter mobile and desktop apps (Android, iOS, macOS, Windows, Linux). See [`gpxm-dart/README.md`](gpxm-dart/README.md).
 
 ## Quick Start
 
@@ -64,8 +72,11 @@ gpxm/
 **CLI:**
 
 ```bash
-php gpxm-php/bin/gpxm compress input.gpx output.gpxm --clean
-php gpxm-php/bin/gpxm info output.gpxm
+php gpxm-php/bin/gpxm compress input.gpx output.gpxm --v2
+php gpxm-php/bin/gpxm upgrade old_v1.gpxm new_v2.gpxm
+php gpxm-php/bin/gpxm verify output.gpxm
+php gpxm-php/bin/gpxm info output.gpxm --json
+php gpxm-php/bin/gpxm export geojson output.gpxm
 php gpxm-php/bin/gpxm decode output.gpxm restored.gpx
 ```
 
@@ -77,20 +88,23 @@ php gpxm-php/bin/gpxm decode output.gpxm restored.gpx
 require __DIR__ . '/gpxm-php/autoload.php';
 
 use GPXM\GPXM;
-use GPXM\Options;
 
 $gpxm = new GPXM();
-$gpxm->encodeFile('input.gpx', 'output.gpxm', options: Options::clean());
+$gpxm->encodeV2File('input.gpx', 'output.gpxm');
+$gpxm->verifyFile('output.gpxm');
+$gpxm->exportFile('geojson', 'output.gpxm', 'output.geojson');
 $gpxm->decodeFile('output.gpxm', 'restored.gpx');
 ```
 
 ### JavaScript
 
 ```js
-import { GPXM, Options } from './gpxm-js/index.js';
+import { GPXM } from './gpxm-js/index.js';
 
 const gpxm = new GPXM();
-const encoded = await gpxm.encode(gpxString, Options.clean());
+const encoded = await gpxm.encodeV2(gpxString, false);
+await gpxm.verify(encoded);
+const geojson = await gpxm.toGeoJson(encoded);
 const restored = await gpxm.decodeText(encoded);
 ```
 
@@ -99,18 +113,23 @@ const restored = await gpxm.decodeText(encoded);
 **CLI:**
 
 ```bash
-python gpxm-py/bin/gpxm compress input.gpx output.gpxm --clean
-python gpxm-py/bin/gpxm info output.gpxm
+python gpxm-py/bin/gpxm compress input.gpx output.gpxm --v2
+python gpxm-py/bin/gpxm upgrade old_v1.gpxm new_v2.gpxm
+python gpxm-py/bin/gpxm verify output.gpxm
+python gpxm-py/bin/gpxm info output.gpxm --json
+python gpxm-py/bin/gpxm export geojson output.gpxm
 python gpxm-py/bin/gpxm decode output.gpxm restored.gpx
 ```
 
 **Library:**
 
 ```python
-from gpxm import GPXM, Options
+from gpxm import GPXM
 
 gpxm = GPXM()
-gpxm.encode_file("input.gpx", "output.gpxm", options=Options.clean_default())
+gpxm.encode_v2_file("input.gpx", "output.gpxm")
+gpxm.verify_file("output.gpxm")
+gpxm.export_file("geojson", "output.gpxm", "output.geojson")
 gpxm.decode_file("output.gpxm", "restored.gpx")
 ```
 
@@ -120,16 +139,19 @@ gpxm.decode_file("output.gpxm", "restored.gpx")
 import 'package:gpxm/gpxm.dart';
 
 final gpxm = Gpxm();
-final encoded = gpxm.encodeText(gpxString, options: GpxmOptions.clean());
+final encoded = gpxm.encodeTextV2(gpxString, includeSensors: false);
+await gpxm.verify(encoded);
+final geoJson = await gpxm.toGeoJson(encoded);
 final restored = await gpxm.decodeText(encoded);
 ```
 
 ## Design Goals
 
-- Exact byte-for-byte restoration of the original GPX file in `preserve` mode
-- Optional namespace-aware sensor cleaning for smaller route-only archives
-- Minimal header overhead (18 bytes)
-- Strict validation of magic bytes, version, flags, lengths, and CRC-32 checksum
+- Exact byte-for-byte restoration of the original GPX file in GPXM 1.0 `preserve` mode
+- Maximum compression with columnar delta encoding (Delta + ZigZag + Varint + SoA) in GPXM 2.0
+- Automatic backward compatibility and seamless upgrading from GPXM 1.0 to 2.0
+- Direct export to GeoJSON, Encoded Polyline, and CSV without external libraries
+- Minimal header overhead (18 bytes) and strict CRC-32 / bounds validation
 - Cross-language interoperability with zero external runtime dependencies
 
 ## Contributing

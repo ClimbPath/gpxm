@@ -1,12 +1,13 @@
 # GPXM for Python
 
-Pure native Python implementation of the GPXM 1.0 binary container format.
+Pure native Python implementation of the GPXM 1.0 and 2.0 binary container formats.
 
 - Zero third-party dependencies
-- Uses Python standard library only (`zlib`, `struct`, `pathlib`, `sys`, `xml.dom.minidom`)
+- Uses Python standard library only (`zlib`, `struct`, `json`, `datetime`, `pathlib`, `sys`, `xml.dom.minidom`)
 - Shared core for both library and CLI usage
 - Bounded decompression to protect against decompression bombs
-- Optional namespace-aware GPX cleaning before compression
+- Backward-compatible support for GPXM 1.0 (`preserve` / `clean`) and GPXM 2.0 (columnar delta encoding)
+- Direct export to GeoJSON, Encoded Polyline, and CSV
 
 ## Requirements
 
@@ -25,15 +26,35 @@ gpxm-py/
 │   ├── checksum.py
 │   ├── options.py
 │   ├── cleaner.py
+│   ├── varint.py
+│   ├── delta_codec.py
+│   ├── exporter.py
 │   └── exceptions.py
 ├── bin/
 │   └── gpxm
 └── README.md
 ```
 
-## Cleaning Modes
+## Format Versions
 
-By default, GPXM runs in `preserve` mode and compresses the original GPX bytes without parsing XML. When cleaning is enabled, filtering inspects XML namespaces and element structure rather than tag names alone (supporting GPX 1.0/1.1, Garmin `TrackPointExtension` v1/v2, `PowerExtension` v1, `GpxExtensions` v3, and Cluetrust `gpxdata`). Empty wrapper elements (such as `<gpxtpx:TrackPointExtension>` and `<extensions>`) are removed automatically after filtering.
+| Feature | GPXM 1.0 (default) | GPXM 2.0 (`--v2`) |
+| :--- | :--- | :--- |
+| Header | 18 bytes (`version = 0x01`, `flags = 0x00`) | 18 bytes (`version = 0x02`, bitfield `flags`) |
+| Payload | Raw XML bytes (compressed with raw DEFLATE) | Columnar (SoA) Delta + ZigZag + Varint (compressed with raw DEFLATE) |
+| Byte-for-byte XML restoration | Yes (in `preserve` mode) | No (rebuilds valid GPX 1.1 XML from numeric columns) |
+| Optional sensor data | Filtered via `Options` / `Cleaner` | Included via `--with-sensors` / `include_sensors=True` |
+| Automatic detection on decode | Yes | Yes |
+
+### GPXM 2.0 Header Flags
+
+- `0x01` (`FLAG_DELTA`): Delta-encoded binary payload
+- `0x02` (`FLAG_ELE`): Includes elevation column (`ele`)
+- `0x04` (`FLAG_TIME`): Includes timestamp column (`time`)
+- `0x08` (`FLAG_SENSORS`): Includes sensor columns (`hr`, `cad`, `power`, `atemp`)
+
+## Cleaning Modes (GPXM 1.0)
+
+By default, GPXM 1.0 runs in `preserve` mode and compresses the original GPX bytes without parsing XML. When cleaning is enabled, filtering inspects XML namespaces and element structure rather than tag names alone (supporting GPX 1.0/1.1, Garmin `TrackPointExtension` v1/v2, `PowerExtension` v1, `GpxExtensions` v3, and Cluetrust `gpxdata`). Empty wrapper elements (such as `<gpxtpx:TrackPointExtension>` and `<extensions>`) are removed automatically after filtering.
 
 | Data | `preserve` (default) | `clean` | `strip_extensions` |
 | :--- | :--- | :--- | :--- |
@@ -69,7 +90,7 @@ header_from_memory = gpxm.inspect(encoded)
 
 `max_output_size` defaults to `67108864` bytes (64 MiB).
 
-### Cleaning with `Options`
+### Cleaning with `Options` (GPXM 1.0)
 
 ```python
 from gpxm import GPXM, Options
@@ -93,24 +114,51 @@ custom = Options(
 gpxm.encode_file("route.gpx", "route_custom.gpxm", level=6, options=custom)
 ```
 
+### GPXM 2.0, Upgrading, Verification, and Exports
+
+```python
+from gpxm import GPXM
+
+gpxm = GPXM()
+
+gpxm.encode_v2_file("route.gpx", "route_v2.gpxm", level=6, include_sensors=False)
+gpxm.encode_v2_file("route.gpx", "route_v2_sensors.gpxm", level=6, include_sensors=True)
+
+gpxm.upgrade_file("route_v1.gpxm", "route_upgraded_v2.gpxm", level=6, include_sensors=False)
+
+verified_header = gpxm.verify_file("route_v2.gpxm")
+restored_xml = gpxm.decode_text(encoded_v2)
+
+gpxm.export_file("geojson", "route_v2.gpxm", "route.geojson")
+gpxm.export_file("polyline", "route_v2.gpxm", "route.txt")
+gpxm.export_file("csv", "route_v2.gpxm", "route.csv")
+```
+
 ## CLI Usage
 
 ```bash
 python bin/gpxm encode <input.gpx> [output.gpxm] [options]
 python bin/gpxm compress <input.gpx> [output.gpxm] [options]
+python bin/gpxm upgrade <input.gpxm> [output.gpxm] [--with-sensors] [--level <0-9>]
 python bin/gpxm decode <input.gpxm> <output.gpx>
-python bin/gpxm info <input.gpxm>
+python bin/gpxm export <geojson|polyline|csv> <input.gpxm> [output]
+python bin/gpxm verify <input.gpxm>
+python bin/gpxm info <input.gpxm> [--json]
 ```
 
-If `[output.gpxm]` is omitted for `encode` or `compress`, the output file is written next to the input file with the `.gpxm` extension. Default compression level is `6`.
+If `[output.gpxm]` is omitted for `encode` or `compress`, the output file is written next to the input file with the `.gpxm` extension. For `upgrade`, the default output extension is `.v2.gpxm`. For `export`, the default output extension matches the format (`.geojson`, `.csv`, or `.txt` for `polyline`). Default compression level is `6`.
 
 ### Options
 
-- `--preserve`: Keep all original GPX bytes (default)
-- `--clean`: Remove sensor extensions (`heart-rate`, `cadence`, `power`, `temperature`, `sensors`)
-- `--strip-extensions`: Remove all GPX `<extensions>` elements
-- `--remove <list>`: Comma-separated custom list of targets: `heart-rate` (`hr`), `cadence` (`cad`), `power`, `temperature` (`temp`), `sensors`, `vendor`
+- `--v2`: Encode using GPXM 2.0 delta binary format
+- `--version <1|2>`: Select format version (default: `1`)
+- `--with-sensors`: Include sensor columns (`hr`, `cad`, `power`, `atemp`) in GPXM 2.0
+- `--preserve`: Keep all original GPX bytes (v1 default)
+- `--clean`: Remove sensor extensions (`heart-rate`, `cadence`, `power`, `temperature`, `sensors`) (v1)
+- `--strip-extensions`: Remove all GPX `<extensions>` elements (v1)
+- `--remove <list>`: Comma-separated custom list of targets: `heart-rate` (`hr`), `cadence` (`cad`), `power`, `temperature` (`temp`), `sensors`, `vendor` (v1)
 - `--level <0-9>`: Compression level (default: `6`)
+- `--json`: Output `info` as JSON
 
 ### Examples
 
@@ -119,28 +167,41 @@ python bin/gpxm compress route.gpx --clean
 python bin/gpxm compress route.gpx --remove heart-rate,cadence,power,temperature
 python bin/gpxm compress route.gpx --strip-extensions
 python bin/gpxm compress route.gpx --preserve --level 9
+
+python bin/gpxm compress route.gpx route_v2.gpxm --v2
+python bin/gpxm compress route.gpx route_v2_sensors.gpxm --v2 --with-sensors
+python bin/gpxm upgrade route_v1.gpxm route_v2.gpxm
+
+python bin/gpxm verify route_v2.gpxm
+python bin/gpxm info route_v2.gpxm --json
+python bin/gpxm export geojson route_v2.gpxm
+python bin/gpxm export polyline route_v2.gpxm
+python bin/gpxm export csv route_v2.gpxm
 ```
 
 On Linux/macOS, you can mark the script executable and run it directly:
 
 ```bash
 chmod +x bin/gpxm
-./bin/gpxm compress input.gpx --clean
+./bin/gpxm compress input.gpx --v2
 ```
 
 On Windows (PowerShell or CMD):
 
 ```powershell
-python "D:\Playground\gpxm\gpxm-py\bin\gpxm" compress "input.gpx" "output.gpxm" --clean
+python "D:\Playground\gpxm\gpxm-py\bin\gpxm" compress "input.gpx" "output.gpxm" --v2
+python "D:\Playground\gpxm\gpxm-py\bin\gpxm" upgrade "output_v1.gpxm" "output_v2.gpxm"
+python "D:\Playground\gpxm\gpxm-py\bin\gpxm" verify "output.gpxm"
+python "D:\Playground\gpxm\gpxm-py\bin\gpxm" export geojson "output.gpxm"
 python "D:\Playground\gpxm\gpxm-py\bin\gpxm" decode "output.gpxm" "restored.gpx"
-python "D:\Playground\gpxm\gpxm-py\bin\gpxm" info "output.gpxm"
+python "D:\Playground\gpxm\gpxm-py\bin\gpxm" info "output.gpxm" --json
 ```
 
 ## Error Handling
 
 All errors raise an exception inheriting from `gpxm.GPXMError`:
 
-- `InvalidFormatError`: invalid input type, header, magic bytes, version, flags, payload length, compression level, trailing data, size limit violation, checksum mismatch, XML parsing error during cleaning, or unknown CLI option/`--remove` target
+- `InvalidFormatError`: invalid input type, header, magic bytes, version, flags, payload length, compression level, trailing data, size limit violation, checksum mismatch, XML parsing error (including non-`<gpx>` root in v2), malformed varint/delta stream, unsupported export format, or unknown CLI option/`--remove` target
 - `CompressionError`: failure during `zlib` deflate or inflate
 - `IOErrorGPXM`: file read or write failure
 

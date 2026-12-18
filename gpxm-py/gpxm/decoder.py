@@ -1,59 +1,86 @@
+from __future__ import annotations
+
 import zlib
+from typing import Any
 
-from .checksum import verify_crc32
+from .checksum import crc32
+from .delta_codec import DeltaCodec
 from .exceptions import CompressionError, InvalidFormatError
-from .header import HEADER_SIZE, Header
+from .header import HEADER_SIZE, HEADER_VERSION_1, HEADER_VERSION_2, Header
 
-DEFAULT_MAX_OUTPUT_SIZE = 64 * 1024 * 1024
+DEFAULT_MAX_OUTPUT_SIZE = 67108864
 
 
 class Decoder:
-    def __init__(self, max_output_size: int = DEFAULT_MAX_OUTPUT_SIZE) -> None:
-        if not isinstance(max_output_size, int) or isinstance(max_output_size, bool) or max_output_size < 0:
-            raise InvalidFormatError("max_output_size must be a non-negative integer.")
-        self.max_output_size = max_output_size
+    def __init__(
+        self,
+        max_output_size: int = DEFAULT_MAX_OUTPUT_SIZE,
+        delta_codec: DeltaCodec | None = None,
+    ) -> None:
+        self._max_output_size = max_output_size
+        self._delta_codec = delta_codec or DeltaCodec()
 
-    def decode(self, gpxm_data: bytes) -> bytes:
-        if not isinstance(gpxm_data, (bytes, bytearray, memoryview)):
-            raise InvalidFormatError("Input must be bytes.")
+    def inspect(self, gpxm_data: bytes | bytearray | memoryview) -> Header:
+        return Header.from_binary(gpxm_data)
 
-        raw = bytes(gpxm_data)
-        header = Header.from_binary(raw)
+    def decode_raw(
+        self, gpxm_data: bytes | bytearray | memoryview
+    ) -> tuple[Header, bytes]:
+        header = Header.from_binary(gpxm_data)
 
-        if header.original_size > self.max_output_size:
-            raise InvalidFormatError("Header original size exceeds allowed limit.")
+        if header.original_size > self._max_output_size:
+            raise InvalidFormatError(
+                "Declared original size exceeds configured maximum output limit."
+            )
 
-        payload = raw[HEADER_SIZE:]
-        if len(payload) != header.compressed_size:
-            raise InvalidFormatError("Payload length does not match header compressed size.")
+        actual_payload_size = len(gpxm_data) - HEADER_SIZE
+        if actual_payload_size != header.compressed_size:
+            raise InvalidFormatError(
+                "Payload length does not match header compressed size."
+            )
+
+        payload = bytes(gpxm_data[HEADER_SIZE : HEADER_SIZE + header.compressed_size])
 
         try:
             decompressor = zlib.decompressobj(-zlib.MAX_WBITS)
             decompressed = decompressor.decompress(payload, header.original_size + 1)
-            if len(decompressed) > header.original_size:
-                raise InvalidFormatError("Decompressed payload exceeds header original size.")
-            remaining = decompressor.flush()
+            decompressed += decompressor.flush()
         except zlib.error as exc:
             raise CompressionError("Failed to inflate GPXM payload.") from exc
 
-        if remaining:
-            decompressed += remaining
-
-        if decompressor.unconsumed_tail or len(decompressed) > header.original_size:
-            raise InvalidFormatError("Decompressed payload exceeds header original size.")
-
-        if not decompressor.eof or decompressor.unused_data:
-            raise InvalidFormatError("Invalid or trailing data in GPXM payload.")
+        if decompressor.unconsumed_tail or decompressor.unused_data:
+            raise InvalidFormatError(
+                "Unexpected trailing or unconsumed data in DEFLATE stream."
+            )
 
         if len(decompressed) != header.original_size:
-            raise InvalidFormatError("Decompressed length does not match header original size.")
+            raise InvalidFormatError(
+                "Decompressed size does not match header original size."
+            )
 
-        if not verify_crc32(decompressed, header.checksum):
-            raise InvalidFormatError("Checksum verification failed.")
+        if crc32(decompressed) != header.checksum:
+            raise InvalidFormatError("CRC-32 checksum mismatch.")
 
-        return decompressed
+        return header, decompressed
 
-    def inspect(self, gpxm_data: bytes) -> Header:
-        if not isinstance(gpxm_data, (bytes, bytearray, memoryview)):
-            raise InvalidFormatError("Input must be bytes.")
-        return Header.from_binary(bytes(gpxm_data))
+    def decode(self, gpxm_data: bytes | bytearray | memoryview) -> bytes:
+        header, payload = self.decode_raw(gpxm_data)
+
+        if header.version == HEADER_VERSION_1:
+            return payload
+
+        track = self._delta_codec.decode_track(payload, header.flags)
+        return self._delta_codec.build_gpx_xml(track).encode("utf-8")
+
+    def decode_text(self, gpxm_data: bytes | bytearray | memoryview) -> str:
+        return self.decode(gpxm_data).decode("utf-8")
+
+    def decode_track(
+        self, gpxm_data: bytes | bytearray | memoryview
+    ) -> dict[str, Any]:
+        header, payload = self.decode_raw(gpxm_data)
+
+        if header.version == HEADER_VERSION_2:
+            return self._delta_codec.decode_track(payload, header.flags)
+
+        return self._delta_codec.parse_gpx(payload)

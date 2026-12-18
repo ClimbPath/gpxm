@@ -1,71 +1,126 @@
 import 'dart:async';
+import 'dart:convert';
 import 'dart:io';
 import 'dart:typed_data';
 
 import 'checksum.dart';
+import 'delta_codec.dart';
 import 'exceptions.dart';
 import 'header.dart';
 
-const int defaultMaxOutputSize = 64 * 1024 * 1024;
+class GpxmRawResult {
+  final GpxmHeader header;
+  final Uint8List payload;
 
-final class Decoder {
+  GpxmRawResult(this.header, this.payload);
+}
+
+class GpxmDecoder {
+  static const int defaultMaxOutputSize = 67108864;
+
   final int maxOutputSize;
+  final GpxmDeltaCodec _deltaCodec;
 
-  Decoder({this.maxOutputSize = defaultMaxOutputSize}) {
-    if (maxOutputSize < 0) {
-      throw const InvalidFormatException('maxOutputSize must be a non-negative integer.');
+  GpxmDecoder({
+    this.maxOutputSize = defaultMaxOutputSize,
+    GpxmDeltaCodec? deltaCodec,
+  }) : _deltaCodec = deltaCodec ?? GpxmDeltaCodec();
+
+  GpxmHeader inspect(Uint8List gpxmData) {
+    return GpxmHeader.fromBinary(gpxmData);
+  }
+
+  Future<GpxmRawResult> decodeRaw(Uint8List gpxmData) async {
+    final header = GpxmHeader.fromBinary(gpxmData);
+
+    if (header.originalSize > maxOutputSize) {
+      throw InvalidFormatException(
+        'Declared original size exceeds configured maximum output limit.',
+      );
     }
+
+    final actualPayloadSize = gpxmData.length - GpxmHeader.size;
+    if (actualPayloadSize != header.compressedSize) {
+      throw InvalidFormatException(
+        'Payload length does not match header compressed size.',
+      );
+    }
+
+    final payload = Uint8List.sublistView(
+      gpxmData,
+      GpxmHeader.size,
+      GpxmHeader.size + header.compressedSize,
+    );
+
+    final decompressed = await _inflateBounded(payload, header.originalSize);
+
+    if (decompressed.length != header.originalSize) {
+      throw InvalidFormatException(
+        'Decompressed size does not match header original size.',
+      );
+    }
+
+    if (!verifyCrc32(decompressed, header.checksum)) {
+      throw InvalidFormatException('CRC-32 checksum mismatch.');
+    }
+
+    return GpxmRawResult(header, decompressed);
   }
 
   Future<Uint8List> decode(Uint8List gpxmData) async {
-    final header = Header.fromBinary(gpxmData);
-
-    if (header.originalSize > maxOutputSize) {
-      throw const InvalidFormatException('Header original size exceeds allowed limit.');
+    final result = await decodeRaw(gpxmData);
+    if (result.header.version == GpxmHeader.version1) {
+      return result.payload;
     }
 
-    final payloadLength = gpxmData.length - headerSize;
-    if (payloadLength != header.compressedSize) {
-      throw const InvalidFormatException('Payload length does not match header compressed size.');
-    }
-
-    final payload = Uint8List.sublistView(gpxmData, headerSize, headerSize + header.compressedSize);
-    final decompressed = await _inflateRawBounded(payload, header.originalSize);
-
-    if (!verifyCrc32(decompressed, header.checksum)) {
-      throw const InvalidFormatException('Checksum verification failed.');
-    }
-
-    return decompressed;
+    final track = _deltaCodec.decodeTrack(result.payload, result.header.flags);
+    return Uint8List.fromList(utf8.encode(_deltaCodec.buildGpxXml(track)));
   }
 
-  Header inspect(Uint8List gpxmData) {
-    return Header.fromBinary(gpxmData);
+  Future<String> decodeText(Uint8List gpxmData) async {
+    final bytes = await decode(gpxmData);
+    try {
+      return utf8.decode(bytes);
+    } on FormatException {
+      throw InvalidFormatException('Decoded GPX is not valid UTF-8.');
+    }
   }
 
-  Future<Uint8List> _inflateRawBounded(Uint8List payload, int expectedSize) async {
-    final output = Uint8List(expectedSize);
-    var offset = 0;
+  Future<GpxmTrack> decodeTrack(Uint8List gpxmData) async {
+    final result = await decodeRaw(gpxmData);
+    if (result.header.version == GpxmHeader.version2) {
+      return _deltaCodec.decodeTrack(result.payload, result.header.flags);
+    }
 
     try {
-      final stream = Stream<List<int>>.fromIterable([payload]).transform(ZLibDecoder(raw: true));
+      return _deltaCodec.parseGpx(utf8.decode(result.payload));
+    } on FormatException {
+      throw InvalidFormatException('Decoded GPX is not valid UTF-8.');
+    }
+  }
+
+  Future<Uint8List> _inflateBounded(Uint8List payload, int expectedSize) async {
+    final decoder = ZLibDecoder(raw: true);
+    final builder = BytesBuilder(copy: false);
+    var total = 0;
+
+    try {
+      final stream = Stream<List<int>>.value(payload).transform(decoder);
       await for (final chunk in stream) {
-        if (offset + chunk.length > expectedSize) {
-          throw const InvalidFormatException('Decompressed payload exceeds header original size.');
+        total += chunk.length;
+        if (total > expectedSize) {
+          throw InvalidFormatException(
+            'Decompressed size exceeds header original size.',
+          );
         }
-        output.setRange(offset, offset + chunk.length, chunk);
-        offset += chunk.length;
+        builder.add(chunk);
       }
     } on InvalidFormatException {
       rethrow;
-    } catch (_) {
-      throw const CompressionException('Failed to inflate GPXM payload.');
+    } catch (error) {
+      throw CompressionException('Failed to inflate GPXM payload: $error');
     }
 
-    if (offset != expectedSize) {
-      throw const InvalidFormatException('Decompressed length does not match header original size.');
-    }
-
-    return output;
+    return builder.toBytes();
   }
 }

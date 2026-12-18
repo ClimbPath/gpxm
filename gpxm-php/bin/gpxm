@@ -17,21 +17,28 @@ function printUsage(): void
     fwrite(STDERR, "Usage:\n");
     fwrite(STDERR, "  gpxm encode <input.gpx> [output.gpxm] [options]\n");
     fwrite(STDERR, "  gpxm compress <input.gpx> [output.gpxm] [options]\n");
+    fwrite(STDERR, "  gpxm upgrade <input.gpxm> [output.gpxm] [--with-sensors] [--level <0-9>]\n");
     fwrite(STDERR, "  gpxm decode <input.gpxm> <output.gpx>\n");
-    fwrite(STDERR, "  gpxm info <input.gpxm>\n\n");
+    fwrite(STDERR, "  gpxm export <geojson|polyline|csv> <input.gpxm> [output]\n");
+    fwrite(STDERR, "  gpxm verify <input.gpxm>\n");
+    fwrite(STDERR, "  gpxm info <input.gpxm> [--json]\n\n");
     fwrite(STDERR, "Options:\n");
-    fwrite(STDERR, "  --preserve           Keep all original GPX bytes (default)\n");
-    fwrite(STDERR, "  --clean              Remove sensor extensions (hr, cadence, power, temperature, sensors)\n");
-    fwrite(STDERR, "  --strip-extensions   Remove all GPX <extensions> elements\n");
+    fwrite(STDERR, "  --v2                 Encode using GPXM 2.0 delta binary format\n");
+    fwrite(STDERR, "  --version <1|2>      Select format version (default: 1)\n");
+    fwrite(STDERR, "  --with-sensors       Include sensor columns in GPXM 2.0\n");
+    fwrite(STDERR, "  --preserve           Keep all original GPX bytes (v1 default)\n");
+    fwrite(STDERR, "  --clean              Remove sensor extensions (v1)\n");
+    fwrite(STDERR, "  --strip-extensions   Remove all GPX <extensions> elements (v1)\n");
     fwrite(STDERR, "  --remove <list>      Comma-separated: heart-rate,cadence,power,temperature,sensors,vendor\n");
     fwrite(STDERR, "  --level <0-9>        Compression level (default: 6)\n");
+    fwrite(STDERR, "  --json               Output info as JSON\n");
 }
 
-function defaultOutputPath(string $inputPath): string
+function defaultOutputPath(string $inputPath, string $extension): string
 {
     $info = pathinfo($inputPath);
     $dir = isset($info['dirname']) && $info['dirname'] !== '.' ? $info['dirname'] . DIRECTORY_SEPARATOR : '';
-    return $dir . $info['filename'] . '.gpxm';
+    return $dir . $info['filename'] . '.' . $extension;
 }
 
 function parseRemoveList(string $list, Options $options): void
@@ -57,12 +64,23 @@ function parseEncodeArgs(array $args): array
     $positionals = [];
     $options = Options::preserve();
     $level = Encoder::DEFAULT_LEVEL;
+    $version = Header::VERSION_1;
+    $withSensors = false;
     $count = count($args);
 
     for ($i = 0; $i < $count; $i++) {
         $arg = $args[$i];
 
-        if ($arg === '--preserve') {
+        if ($arg === '--v2') {
+            $version = Header::VERSION_2;
+        } elseif ($arg === '--version') {
+            $i++;
+            $version = (int) ($args[$i] ?? 0);
+        } elseif (str_starts_with($arg, '--version=')) {
+            $version = (int) substr($arg, 10);
+        } elseif ($arg === '--with-sensors') {
+            $withSensors = true;
+        } elseif ($arg === '--preserve') {
             $options = Options::preserve();
         } elseif ($arg === '--clean') {
             $options = Options::clean();
@@ -95,18 +113,18 @@ function parseEncodeArgs(array $args): array
         }
     }
 
+    if ($version !== Header::VERSION_1 && $version !== Header::VERSION_2) {
+        throw new InvalidFormatException('Format version must be 1 or 2.');
+    }
+
     if (count($positionals) < 1) {
         throw new InvalidFormatException('Missing input GPX file path.');
     }
 
     $inputPath = $positionals[0];
-    $outputPath = $positionals[1] ?? defaultOutputPath($inputPath);
+    $outputPath = $positionals[1] ?? defaultOutputPath($inputPath, 'gpxm');
 
-    if (isset($positionals[2]) && ctype_digit($positionals[2])) {
-        $level = (int) $positionals[2];
-    }
-
-    return [$inputPath, $outputPath, $level, $options];
+    return [$inputPath, $outputPath, $level, $options, $version, $withSensors];
 }
 
 if ($argc < 3) {
@@ -119,17 +137,50 @@ $gpxm = new GPXM();
 
 try {
     if ($command === 'encode' || $command === 'compress') {
-        [$inputPath, $outputPath, $level, $options] = parseEncodeArgs(array_slice($argv, 2));
-        $header = $gpxm->encodeFile($inputPath, $outputPath, $level, $options);
-        $ratio = $header->originalSize > 0
-            ? ($header->compressedSize / $header->originalSize) * 100
-            : 0.0;
+        [$inputPath, $outputPath, $level, $options, $version, $withSensors] = parseEncodeArgs(array_slice($argv, 2));
+        $header = $version === Header::VERSION_2
+            ? $gpxm->encodeV2File($inputPath, $outputPath, $level, $withSensors)
+            : $gpxm->encodeFile($inputPath, $outputPath, $level, $options);
 
+        $total = $header->compressedSize + Header::SIZE;
+        $ratio = $header->originalSize > 0 ? ($header->compressedSize / $header->originalSize) * 100 : 0.0;
         echo sprintf(
-            "Encoded %d bytes -> %d bytes (%.1f%%, crc32: %08X)\n",
+            "Encoded v%d: %d bytes -> %d bytes (%.1f%%, flags: 0x%02X, crc32: %08X)\n",
+            $header->version,
+            $header->originalSize,
+            $total,
+            $ratio,
+            $header->flags,
+            $header->checksum
+        );
+        exit(0);
+    }
+
+    if ($command === 'upgrade') {
+        $positionals = [];
+        $level = Encoder::DEFAULT_LEVEL;
+        $withSensors = false;
+        for ($i = 2; $i < $argc; $i++) {
+            if ($argv[$i] === '--with-sensors') {
+                $withSensors = true;
+            } elseif ($argv[$i] === '--level' && isset($argv[$i + 1]) && ctype_digit($argv[$i + 1])) {
+                $level = (int) $argv[++$i];
+            } else {
+                $positionals[] = $argv[$i];
+            }
+        }
+        if (count($positionals) < 1) {
+            throw new InvalidFormatException('Missing input GPXM file path.');
+        }
+        $inputPath = $positionals[0];
+        $outputPath = $positionals[1] ?? defaultOutputPath($inputPath, 'v2.gpxm');
+        $header = $gpxm->upgradeFile($inputPath, $outputPath, $level, $withSensors);
+        echo sprintf(
+            "Upgraded to v%d: %d bytes -> %d bytes (flags: 0x%02X, crc32: %08X)\n",
+            $header->version,
             $header->originalSize,
             $header->compressedSize + Header::SIZE,
-            $ratio,
+            $header->flags,
             $header->checksum
         );
         exit(0);
@@ -140,24 +191,51 @@ try {
             printUsage();
             exit(1);
         }
-
         $header = $gpxm->decodeFile($argv[2], $argv[3]);
-        echo sprintf(
-            "Decoded %d bytes (crc32: %08X)\n",
-            $header->originalSize,
-            $header->checksum
-        );
+        echo sprintf("Decoded v%d -> %s (crc32: %08X)\n", $header->version, $argv[3], $header->checksum);
+        exit(0);
+    }
+
+    if ($command === 'export') {
+        if ($argc < 4) {
+            printUsage();
+            exit(1);
+        }
+        $format = strtolower($argv[2]);
+        $inputPath = $argv[3];
+        $ext = $format === 'polyline' ? 'txt' : $format;
+        $outputPath = $argv[4] ?? defaultOutputPath($inputPath, $ext);
+        $gpxm->exportFile($format, $inputPath, $outputPath);
+        echo sprintf("Exported %s -> %s\n", $format, $outputPath);
+        exit(0);
+    }
+
+    if ($command === 'verify') {
+        $header = $gpxm->verifyFile($argv[2]);
+        echo sprintf("OK (v%d, %d bytes, crc32: %08X)\n", $header->version, $header->compressedSize + Header::SIZE, $header->checksum);
         exit(0);
     }
 
     if ($command === 'info') {
+        $asJson = in_array('--json', array_slice($argv, 3), true);
         $header = $gpxm->inspectFile($argv[2]);
-        echo sprintf("Version:         %d\n", $header->version);
-        echo sprintf("Flags:           0x%02X\n", $header->flags);
-        echo sprintf("Original Size:   %d bytes\n", $header->originalSize);
-        echo sprintf("Compressed Size: %d bytes\n", $header->compressedSize);
-        echo sprintf("Total Size:      %d bytes\n", $header->compressedSize + Header::SIZE);
-        echo sprintf("CRC-32:          %08X\n", $header->checksum);
+        if ($asJson) {
+            echo json_encode([
+                'version' => $header->version,
+                'flags' => sprintf('0x%02X', $header->flags),
+                'originalSize' => $header->originalSize,
+                'compressedSize' => $header->compressedSize,
+                'totalSize' => $header->compressedSize + Header::SIZE,
+                'crc32' => sprintf('%08X', $header->checksum),
+            ], JSON_PRETTY_PRINT) . "\n";
+        } else {
+            echo sprintf("Version:         %d\n", $header->version);
+            echo sprintf("Flags:           0x%02X\n", $header->flags);
+            echo sprintf("Original Size:   %d bytes\n", $header->originalSize);
+            echo sprintf("Compressed Size: %d bytes\n", $header->compressedSize);
+            echo sprintf("Total Size:      %d bytes\n", $header->compressedSize + Header::SIZE);
+            echo sprintf("CRC-32:          %08X\n", $header->checksum);
+        }
         exit(0);
     }
 
