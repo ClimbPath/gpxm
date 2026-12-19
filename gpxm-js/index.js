@@ -1,3 +1,20 @@
+/**
+ * GPXM for JavaScript (ES Module)
+ *
+ * Compact binary container format for GPX files supporting
+ * GPXM 1.0 (lossless raw XML) and GPXM 2.0 (columnar delta-encoded binary).
+ *
+ * Features:
+ * - Zero dependencies (native Web Streams deflate-raw, DataView, BigInt)
+ * - Automatic version detection on decode and v1.0 -> v2.0 upgrade
+ * - Integrity verification (header bounds, payload length, CRC-32)
+ * - Direct exports: GeoJSON, Encoded Polyline, CSV
+ *
+ * @version 2.0.0
+ * @license See LICENSE file in the repository root.
+ * @see specification/GPXM-1_0.md
+ * @see specification/GPXM-2_0.md
+ */
 export { crc32 } from './src/checksum.js';
 export { Cleaner } from './src/cleaner.js';
 export { DEFAULT_MAX_OUTPUT_SIZE, Decoder } from './src/decoder.js';
