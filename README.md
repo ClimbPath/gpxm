@@ -35,7 +35,7 @@ Real-world sample exported from Garmin with default settings (**cycling, 102 km 
 
 ### GPXM 1.0 Cleaning
 
-PHP, JavaScript, Python, Dart, and Go implementations support optional namespace-aware GPX cleaning before compression in GPXM 1.0 (Rust currently operates in `preserve` mode for v1.0). Filtering inspects XML namespaces and element structure rather than tag names alone (supporting GPX 1.0/1.1, Garmin `TrackPointExtension` v1/v2, `PowerExtension` v1, `GpxExtensions` v3, and Cluetrust `gpxdata`), and removes empty wrapper elements automatically where applicable.
+PHP, JavaScript, Python, and Dart implementations support optional namespace-aware GPX cleaning before compression in GPXM 1.0 (Rust currently operates in `preserve` mode for v1.0). Filtering inspects XML namespaces and element structure rather than tag names alone (supporting GPX 1.0/1.1, Garmin `TrackPointExtension` v1/v2, `PowerExtension` v1, `GpxExtensions` v3, and Cluetrust `gpxdata`), and removes empty wrapper elements automatically where applicable.
 
 - **`preserve` (default):** Keeps all original GPX bytes untouched without parsing XML.
 - **`clean`:** Removes sensor extensions (heart rate, cadence, power, temperature, and other sensor fields) while keeping GPS coordinates, elevation, timestamps, and track metadata.
@@ -43,7 +43,7 @@ PHP, JavaScript, Python, Dart, and Go implementations support optional namespace
 
 ### GPXM 2.0 Column & Sensor Filtering
 
-In **GPXM 2.0**, sensor columns (`hr`, `cad`, `power`, `atemp`) are excluded by default. Granular filtering options are available in Dart, Go, and Rust:
+In **GPXM 2.0**, sensor columns (`hr`, `cad`, `power`, `atemp`) are excluded by default. Granular filtering options are available in Dart and Rust:
 
 - **`--minimal`:** Drops elevation (`ele`), timestamps (`time`), and all sensor columns for maximum compression.
 - **`--no-ele` / `--no-time`:** Omit elevation or timestamp columns independently.
@@ -60,7 +60,6 @@ gpxm/
 ├── gpxm-js/         # JavaScript (ES Module) implementation
 ├── gpxm-py/         # Python implementation & CLI
 ├── gpxm-dart/       # Dart implementation (Flutter native)
-├── gpxm-go/         # Go implementation & CLI
 ├── gpxm-rust/       # Rust implementation & CLI (Windows .exe target)
 ├── VERSION.md       # Current version and changelog
 ├── README.md
@@ -70,13 +69,12 @@ gpxm/
 
 ## Implementations
 
-All six implementations support **GPXM 1.0 and 2.0**, automatic version detection on decode, v1-to-v2 upgrading (`upgrade`), integrity verification (`verify`), and direct exports (**GeoJSON**, **Encoded Polyline**, **CSV**):
+All five implementations support **GPXM 1.0 and 2.0**, automatic version detection on decode, v1-to-v2 upgrading (`upgrade`), integrity verification (`verify`), and direct exports (**GeoJSON**, **Encoded Polyline**, **CSV**):
 
 - **PHP** (`gpxm-php/`): Pure native PHP 8.1+ implementation using `gzdeflate()`, `gzinflate()`, `crc32()`, and `DOMDocument`. Zero third-party dependencies, no Composer required, and a built-in CLI tool sharing the same core library. See [`gpxm-php/README.md`](gpxm-php/README.md).
 - **JavaScript** (`gpxm-js/`): Zero-dependency ES Module using native Web APIs (`CompressionStream` / `DecompressionStream` with `deflate-raw`, `DataView`, `Uint8Array`, `BigInt`, `DOMParser`, `XMLSerializer`). Works in modern browsers, Node.js, Deno, and Bun, with bounded streaming inflation. See [`gpxm-js/README.md`](gpxm-js/README.md).
 - **Python** (`gpxm-py/`): Pure native Python 3.10+ implementation using `zlib`, `struct`, `json`, `datetime`, `pathlib`, `sys`, and `xml.dom.minidom`. Zero third-party dependencies, bounded decompression, and a built-in CLI tool sharing the same core library. See [`gpxm-py/README.md`](gpxm-py/README.md).
 - **Dart** (`gpxm-dart/`): Pure native Dart 3.0+ implementation using `dart:io`, `dart:typed_data`, `dart:convert`, `dart:async`, `dart:math`, and built-in XML parsing/cleaning. Zero third-party dependencies, bounded streaming decompression, granular v2.0 `GpxmOptions`, `stats()`, `versionInfo()`, suitable for Flutter mobile and desktop apps (Android, iOS, macOS, Windows, Linux). See [`gpxm-dart/README.md`](gpxm-dart/README.md).
-- **Go** (`gpxm-go/`): Pure native Go 1.22+ implementation using `compress/flate`, `hash/crc32`, `encoding/binary`, `encoding/xml`, and `encoding/json`. Zero third-party dependencies, compiles to a single standalone CLI binary with batch mode, `stats`, `version`, and v2.0 filtering. See [`gpxm-go/README.md`](gpxm-go/README.md).
 - **Rust** (`gpxm-rust/`): Fast native Rust (Edition 2021) library and CLI using `miniz_oxide` for raw DEFLATE and pure Rust for CRC-32, varint, namespace-aware XML parsing (`xml.rs`), exporters, `stats`, `version`, batch mode, and v2.0 filtering. See [`gpxm-rust/README.md`](gpxm-rust/README.md).
 
 ## Windows Executable (`gpxm.exe`)
@@ -170,7 +168,7 @@ const restored = await gpxm.decodeText(encoded);
 
 ```bash
 python gpxm-py/bin/gpxm compress input.gpx output.gpxm --v2
-python gpxm-py/bin/gpxm upgrade old_v1.gpxm new_v2.gpxm
+php gpxm-py/bin/gpxm upgrade old_v1.gpxm new_v2.gpxm
 python gpxm-py/bin/gpxm verify output.gpxm
 python gpxm-py/bin/gpxm info output.gpxm --json
 python gpxm-py/bin/gpxm export geojson output.gpxm
@@ -201,20 +199,6 @@ final stats = await gpxm.stats(encoded);
 final version = Gpxm.versionInfo();
 final geoJson = await gpxm.toGeoJson(encoded);
 final restored = await gpxm.decodeText(encoded);
-```
-
-### Go
-
-```bash
-go build -o gpxm ./gpxm-go/cmd/gpxm
-./gpxm compress input.gpx output.gpxm --v2
-./gpxm upgrade old_v1.gpxm new_v2.gpxm
-./gpxm verify output.gpxm
-./gpxm info output.gpxm --json
-./gpxm stats output.gpxm --json
-./gpxm version --json
-./gpxm export geojson output.gpxm
-./gpxm decode output.gpxm restored.gpx
 ```
 
 ### Rust

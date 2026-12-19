@@ -45,7 +45,6 @@ Total header size: **18 bytes**.
   - **JavaScript:** `CompressionStream('deflate-raw')` / `DecompressionStream('deflate-raw')` (uses the runtime engine's default level; no level parameter is exposed by the Web API)
   - **Python:** `zlib.compressobj(level, zlib.DEFLATED, -zlib.MAX_WBITS)` / `zlib.decompressobj(-zlib.MAX_WBITS)`
   - **Dart:** `ZLibEncoder(raw: true, level: level)` / `ZLibDecoder(raw: true)`
-  - **Go:** `compress/flate` (`flate.NewWriter()` / `flate.NewReader()`)
   - **Rust:** `miniz_oxide` (`deflate::compress_to_vec()` / `inflate::decompress_to_vec_with_limit()`)
 
 ## GPXM 1.0 Payload & Optional Cleaning

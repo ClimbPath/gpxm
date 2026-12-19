@@ -11,7 +11,7 @@
 
 ### [2.0.0] – 2026-12-19
 
-Major release introducing the **GPXM 2.0** columnar delta-encoded binary format, full backward compatibility with **GPXM 1.0**, seamless `1.0 → 2.0` upgrading, granular column/sensor filtering, track statistics, batch CLI processing, integrity verification, and direct map/data exports across PHP, JavaScript, Python, Dart, Go, and Rust.
+Major release introducing the **GPXM 2.0** columnar delta-encoded binary format, full backward compatibility with **GPXM 1.0**, seamless `1.0 → 2.0` upgrading, granular column/sensor filtering, track statistics, batch CLI processing, integrity verification, and direct map/data exports across PHP, JavaScript, Python, Dart, and Rust.
 
 #### Format & Specification
 - Added **GPXM 2.0 (`0x02`)** specification in `specification/GPXM-2_0.md` while keeping `specification/GPXM-1_0.md` intact.
@@ -41,7 +41,6 @@ Major release introducing the **GPXM 2.0** columnar delta-encoded binary format,
 - **JavaScript (`gpxm-js/`):** Added `varint.js` (using `BigInt`), `delta-codec.js`, and `exporter.js`; updated `header.js`, `encoder.js`, `decoder.js`, `gpxm.js`, and `index.js`. Added self-hosted ES Module import documentation.
 - **Python (`gpxm-py/`):** Added `varint.py`, `delta_codec.py`, and `exporter.py`; updated `header.py`, `encoder.py`, `decoder.py`, `gpxm.py`, `__init__.py`, and CLI.
 - **Dart (`gpxm-dart/`):** Updated `options.dart`, `delta_codec.dart`, `encoder.dart`, and `gpxm_client.dart` with granular v2.0 filtering, `stats()` / `statsFile()`, and `Gpxm.versionInfo()`; bumped `pubspec.yaml` to `2.0.0`.
-- **Go (`gpxm-go/`):** Zero-dependency standard library implementation (`compress/flate`, `hash/crc32`, `encoding/xml`, `encoding/json`) with `Options`, `Stats` / `StatsFile`, `GetVersionInfo`, and standalone CLI supporting batch mode and all v2.0 filtering flags.
 - **Rust (`gpxm-rust/`):** Minimal-dependency implementation (`miniz_oxide`) with dedicated namespace-aware `xml.rs` parser/serializer, `options.rs`, `delta.rs`, `encoder.rs`, `decoder.rs`, `exporter.rs`, `lib.rs`, and standalone CLI binary supporting batch mode, `stats`, `version`, and all v2.0 filtering flags.
 
 #### Documentation & Benchmarks
