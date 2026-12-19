@@ -31,6 +31,13 @@ Real-world sample exported from Garmin with default settings (**cycling, 102 km 
 | GPXM 1.0 (default `preserve` mode) | 512 KB | -91.7% | 8.3% |
 | GPXM 2.0 (default delta binary mode) | 56.3 KB | -99.1% | 0.9% |
 
+## Real-World Case Study (ClimbPath)
+
+See how **ClimbPath** uses `gpxm-php` and `gpxm-js` together in production — stripping sensor data on upload, storing compact `.gpxm` tracks, streaming raw binary data to the browser, and rendering maps or generating `.gpx` downloads from a `Blob`:
+
+- **English:** [`examples/CLIMBPATH-EN.md`](examples/CLIMBPATH-EN.md)
+- **Česky:** [`examples/CLIMBPATH-CS.md`](examples/CLIMBPATH-CS.md)
+
 ## Cleaning & Filtering Modes
 
 ### GPXM 1.0 Cleaning
@@ -56,6 +63,7 @@ In **GPXM 2.0**, sensor columns (`hr`, `cad`, `power`, `atemp`) are excluded by 
 ```text
 gpxm/
 ├── specification/   # Format specifications (GPXM-1_0.md, GPXM-2_0.md)
+├── examples/        # Real-world case studies (CLIMBPATH-EN.md, CLIMBPATH-CS.md)
 ├── gpxm-php/        # PHP implementation & CLI
 ├── gpxm-js/         # JavaScript (ES Module) implementation
 ├── gpxm-py/         # Python implementation & CLI
@@ -168,7 +176,7 @@ const restored = await gpxm.decodeText(encoded);
 
 ```bash
 python gpxm-py/bin/gpxm compress input.gpx output.gpxm --v2
-php gpxm-py/bin/gpxm upgrade old_v1.gpxm new_v2.gpxm
+python gpxm-py/bin/gpxm upgrade old_v1.gpxm new_v2.gpxm
 python gpxm-py/bin/gpxm verify output.gpxm
 python gpxm-py/bin/gpxm info output.gpxm --json
 python gpxm-py/bin/gpxm export geojson output.gpxm

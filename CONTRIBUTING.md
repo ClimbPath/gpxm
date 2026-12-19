@@ -9,6 +9,7 @@ Thank you for considering contributing to GPXM.
 - Keep language-specific implementations isolated in their own top-level directories (`gpxm-php/`, `gpxm-js/`, `gpxm-py/`, `gpxm-dart/`, and `gpxm-rust/`).
 - Follow the formats defined in [`specification/GPXM-1_0.md`](specification/GPXM-1_0.md) and [`specification/GPXM-2_0.md`](specification/GPXM-2_0.md) strictly so files encoded in one language decode cleanly in another.
 - Preserve backward compatibility: decoders supporting GPXM 2.0 must continue to decode GPXM 1.0 containers automatically.
+- Keep real-world integration guides and case studies under `examples/` (see [`examples/CLIMBPATH-EN.md`](examples/CLIMBPATH-EN.md) and [`examples/CLIMBPATH-CS.md`](examples/CLIMBPATH-CS.md)).
 - Do not add a `.gitignore` file to the repository.
 - Avoid committing temporary files, build artifacts, caches, or development outputs.
 
