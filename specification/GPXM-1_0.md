@@ -24,11 +24,13 @@ Total header size: **18 bytes**.
 
 - Method: Raw DEFLATE (RFC 1951) without zlib or gzip wrappers.
 - Default compression level: `6` (valid range: `0`–`9`).
-- Standard-library mappings:
+- Standard-library / minimal-dependency mappings:
   - **PHP:** `gzdeflate()` / `gzinflate()`
   - **JavaScript:** `CompressionStream('deflate-raw')` / `DecompressionStream('deflate-raw')` (uses the runtime engine's default level; no level parameter is exposed by the Web API)
   - **Python:** `zlib.compressobj(level, zlib.DEFLATED, -zlib.MAX_WBITS)` / `zlib.decompressobj(-zlib.MAX_WBITS)`
   - **Dart:** `ZLibEncoder(raw: true, level: level)` / `ZLibDecoder(raw: true)`
+  - **Go:** `compress/flate` (`flate.NewWriter()` / `flate.NewReader()`)
+  - **Rust:** `miniz_oxide` (`deflate::compress_to_vec()` / `inflate::decompress_to_vec_with_limit()`)
 
 ## Optional Pre-Compression Cleaning
 
@@ -36,9 +38,19 @@ Encoders MAY offer optional namespace-aware XML cleaning prior to encoding:
 
 - `preserve` (default): MUST NOT parse or modify input GPX bytes.
 - `clean`: Removes sensor extensions (heart rate, cadence, power, temperature, and other sensor fields) while retaining GPS coordinates, elevation, timestamps, and track metadata.
-- `custom` / `strip-extensions`: Selectively removes configured extension targets or all GPX `<extensions>` elements.
+- `custom` / `strip-extensions`: Selectively removes configured extension targets (`hr`, `cad`, `power`, `atemp`, `sensors`, `vendor`) or all GPX `<extensions>` elements.
+- Empty wrapper elements (such as `<gpxtpx:TrackPointExtension>` and `<extensions>`) are removed automatically after filtering.
 
 When cleaning is enabled, `Original Size` and `Checksum` MUST be computed over the cleaned byte stream that is passed to raw DEFLATE. The GPXM 1.0 container header and decoding behavior do not change.
+
+## Recommended Library & CLI Capabilities
+
+Implementations SHOULD provide a consistent core interface across languages:
+
+- **Core operations:** `encode`, `decode`, `inspect`, `verify`, `upgrade` (1.0 → 2.0), and `stats`.
+- **Exports:** GeoJSON, Encoded Polyline, and CSV.
+- **Version reporting:** Library version, implementation identifier, runtime info, and supported format versions (`1.0`, `2.0`).
+- **Batch processing (CLI):** Directory input support with optional recursive traversal (`-r` / `--recursive`), skip-existing by default, and explicit overwrite (`--overwrite`).
 
 ## Integrity and Security Verification
 

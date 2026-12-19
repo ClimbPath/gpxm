@@ -1,449 +1,365 @@
 import { InvalidFormatError } from './exceptions.js';
 import { FLAG_DELTA, FLAG_ELE, FLAG_SENSORS, FLAG_TIME } from './header.js';
-import {
-  decodeSigned,
-  decodeString,
-  decodeUnsigned,
-  encodeSigned,
-  encodeString,
-  encodeUnsigned,
-} from './varint.js';
+import { Options } from './options.js';
 
-const LAT_LON_SCALE = 10000000;
-const ELE_SCALE = 10;
-const TEMP_SCALE = 10;
-
-const TRACK_POINT_EXT_NAMESPACES = new Set([
-  'http://www.garmin.com/xmlschemas/TrackPointExtension/v1',
-  'http://www.garmin.com/xmlschemas/TrackPointExtension/v2',
-]);
-const GARMIN_POWER_NAMESPACE = 'http://www.garmin.com/xmlschemas/PowerExtension/v1';
-const CLUETRUST_NAMESPACE = 'http://www.cluetrust.com/XML/GPXDATA/1/0';
-
-function escapeXml(value) {
-  return String(value)
-    .replaceAll('&', '&amp;')
-    .replaceAll('<', '&lt;')
-    .replaceAll('>', '&gt;')
-    .replaceAll('"', '&quot;')
-    .replaceAll("'", '&apos;');
-}
-
-function formatIsoSeconds(timestamp) {
-  const date = new Date(timestamp * 1000);
-  return date.toISOString().replace('.000Z', 'Z');
-}
+const COORD_SCALE = 10000000;
+const ELE_SCALE = 100;
+const textEncoder = new TextEncoder();
+const textDecoder = new TextDecoder();
 
 export class DeltaCodec {
-  parseGpx(gpxXml) {
-    if (typeof DOMParser === 'undefined') {
-      throw new InvalidFormatError('DOMParser is not available in this runtime.');
-    }
+  encodeTrack(track, options = false) {
+    const opts =
+      options instanceof Options
+        ? options
+        : new Options({ includeEle: true, includeTime: true, includeSensors: Boolean(options) });
 
-    const parser = new DOMParser();
-    const doc = parser.parseFromString(gpxXml, 'application/xml');
-    const parseError = doc.getElementsByTagName('parsererror')[0];
-
-    if (parseError || !doc.documentElement) {
-      throw new InvalidFormatError('Failed to parse GPX XML.');
-    }
-
-    const root = doc.documentElement;
-    if ((root.localName || '') !== 'gpx') {
-      throw new InvalidFormatError('Root XML element must be <gpx>.');
-    }
-
-    const creator = root.getAttribute('creator') || '';
-    let name = '';
-    let type = '';
-
-    const allElements = doc.getElementsByTagName('*');
-    for (let i = 0; i < allElements.length; i++) {
-      const el = allElements[i];
-      if ((el.localName || '') === 'trk') {
-        for (let j = 0; j < el.childNodes.length; j++) {
-          const child = el.childNodes[j];
-          if (child.nodeType !== 1) {
-            continue;
-          }
-          if (name === '' && child.localName === 'name') {
-            name = (child.textContent || '').trim();
-          } else if (type === '' && child.localName === 'type') {
-            type = (child.textContent || '').trim();
-          }
-        }
-        break;
-      }
-    }
-
-    const points = [];
-    for (let i = 0; i < allElements.length; i++) {
-      const el = allElements[i];
-      const localName = el.localName || '';
-      if (localName !== 'trkpt' && localName !== 'rtept') {
-        continue;
-      }
-
-      if (!el.hasAttribute('lat') || !el.hasAttribute('lon')) {
-        continue;
-      }
-
-      const point = {
-        lat: Number.parseFloat(el.getAttribute('lat')),
-        lon: Number.parseFloat(el.getAttribute('lon')),
-        ele: null,
-        time: null,
-        hr: null,
-        cad: null,
-        power: null,
-        atemp: null,
-      };
-
-      for (let j = 0; j < el.childNodes.length; j++) {
-        const child = el.childNodes[j];
-        if (child.nodeType !== 1) {
-          continue;
-        }
-        const text = (child.textContent || '').trim();
-        if (child.localName === 'ele' && text !== '') {
-          point.ele = Number.parseFloat(text);
-        } else if (child.localName === 'time' && text !== '') {
-          const ms = Date.parse(text);
-          point.time = Number.isNaN(ms) ? null : Math.trunc(ms / 1000);
-        } else if (child.localName === 'extensions') {
-          this.extractSensors(child, point);
-        }
-      }
-
-      points.push(point);
-    }
-
-    return { creator, name, type, points };
-  }
-
-  encodeTrack(track, includeSensors = false) {
     const points = track.points || [];
-    let hasEle = false;
-    let hasTime = false;
-    let hasSensors = false;
+    const count = points.length;
 
-    for (const point of points) {
-      if (point.ele !== null) {
-        hasEle = true;
-      }
-      if (point.time !== null) {
-        hasTime = true;
-      }
-      if (
-        includeSensors &&
-        (point.hr !== null || point.cad !== null || point.power !== null || point.atemp !== null)
-      ) {
-        hasSensors = true;
-      }
-    }
+    const lats = points.map((p) => p.lat);
+    const lons = points.map((p) => p.lon);
+    const eles = points.map((p) => p.ele ?? null);
+    const times = points.map((p) => p.time ?? null);
+    const hrs = points.map((p) => p.hr ?? null);
+    const cads = points.map((p) => p.cad ?? null);
+    const powers = points.map((p) => p.power ?? null);
+    const atemps = points.map((p) => p.atemp ?? null);
+
+    const hasEle = opts.includeEle && this.hasAnyValue(eles);
+    const hasTime = opts.includeTime && this.hasAnyValue(times);
+
+    const keepHr = opts.includeSensors && !opts.stripExtensions && !opts.removeHeartRate;
+    const keepCad = opts.includeSensors && !opts.stripExtensions && !opts.removeCadence;
+    const keepPower = opts.includeSensors && !opts.stripExtensions && !opts.removePower;
+    const keepAtemp = opts.includeSensors && !opts.stripExtensions && !opts.removeTemperature;
+
+    const hasHr = keepHr && this.hasAnyValue(hrs);
+    const hasCad = keepCad && this.hasAnyValue(cads);
+    const hasPower = keepPower && this.hasAnyValue(powers);
+    const hasAtemp = keepAtemp && this.hasAnyValue(atemps);
+    const hasSensors = hasHr || hasCad || hasPower || hasAtemp;
 
     let flags = FLAG_DELTA;
-    if (hasEle) {
-      flags |= FLAG_ELE;
-    }
-    if (hasTime) {
-      flags |= FLAG_TIME;
-    }
-    if (hasSensors) {
-      flags |= FLAG_SENSORS;
-    }
+    if (hasEle) flags |= FLAG_ELE;
+    if (hasTime) flags |= FLAG_TIME;
+    if (hasSensors) flags |= FLAG_SENSORS;
 
     const out = [];
-    encodeString(track.creator || '', out);
-    encodeString(track.name || '', out);
-    encodeString(track.type || '', out);
-    encodeUnsigned(points.length, out);
+    this.writeUvarint(out, count);
+    this.writeString(out, track.creator || '');
+    this.writeString(out, track.name || '');
+    this.writeString(out, track.type || '');
 
-    const lats = [];
-    const lons = [];
-    const eles = [];
-    const times = [];
-    const hrs = [];
-    const cads = [];
-    const powers = [];
-    const atemps = [];
+    this.writeDeltaColumn(out, lats, COORD_SCALE);
+    this.writeDeltaColumn(out, lons, COORD_SCALE);
 
-    for (const point of points) {
-      lats.push(BigInt(Math.round(Number(point.lat) * LAT_LON_SCALE)));
-      lons.push(BigInt(Math.round(Number(point.lon) * LAT_LON_SCALE)));
-      eles.push(point.ele !== null ? BigInt(Math.round(Number(point.ele) * ELE_SCALE)) : null);
-      times.push(point.time !== null ? BigInt(Math.trunc(Number(point.time))) : null);
-      hrs.push(point.hr !== null ? BigInt(Math.trunc(Number(point.hr))) : null);
-      cads.push(point.cad !== null ? BigInt(Math.trunc(Number(point.cad))) : null);
-      powers.push(point.power !== null ? BigInt(Math.trunc(Number(point.power))) : null);
-      atemps.push(
-        point.atemp !== null ? BigInt(Math.round(Number(point.atemp) * TEMP_SCALE)) : null
-      );
-    }
-
-    this.encodeRequiredColumn(lats, out);
-    this.encodeRequiredColumn(lons, out);
-
-    if (hasEle) {
-      this.encodeOptionalColumn(eles, out);
-    }
-    if (hasTime) {
-      this.encodeOptionalColumn(times, out);
-    }
+    if (hasEle) this.writeOptionalDeltaColumn(out, eles, count, ELE_SCALE);
+    if (hasTime) this.writeOptionalDeltaColumn(out, times, count, 1);
     if (hasSensors) {
-      this.encodeOptionalColumn(hrs, out);
-      this.encodeOptionalColumn(cads, out);
-      this.encodeOptionalColumn(powers, out);
-      this.encodeOptionalColumn(atemps, out);
+      this.writeOptionalDeltaColumn(out, hasHr ? hrs : [], count, 1);
+      this.writeOptionalDeltaColumn(out, hasCad ? cads : [], count, 1);
+      this.writeOptionalDeltaColumn(out, hasPower ? powers : [], count, 1);
+      this.writeOptionalDeltaColumn(out, hasAtemp ? atemps : [], count, 1);
     }
 
-    return { payload: new Uint8Array(out), flags };
+    return [new Uint8Array(out), flags];
   }
 
   decodeTrack(payload, flags) {
-    if ((flags & FLAG_DELTA) === 0) {
-      throw new InvalidFormatError('Missing delta flag in GPXM 2.0 header.');
-    }
-
+    const data = payload instanceof Uint8Array ? payload : new Uint8Array(payload);
     const state = { offset: 0 };
-    const creator = decodeString(payload, state);
-    const name = decodeString(payload, state);
-    const type = decodeString(payload, state);
-    const count = Number(decodeUnsigned(payload, state));
 
-    const lats = this.decodeRequiredColumn(payload, state, count);
-    const lons = this.decodeRequiredColumn(payload, state, count);
+    const count = this.readUvarint(data, state);
+    const creator = this.readString(data, state);
+    const name = this.readString(data, state);
+    const type = this.readString(data, state);
 
-    const hasEle = (flags & FLAG_ELE) !== 0;
-    const hasTime = (flags & FLAG_TIME) !== 0;
-    const hasSensors = (flags & FLAG_SENSORS) !== 0;
+    const lats = this.readDeltaColumn(data, state, count, COORD_SCALE);
+    const lons = this.readDeltaColumn(data, state, count, COORD_SCALE);
 
-    const eles = hasEle
-      ? this.decodeOptionalColumn(payload, state, count)
-      : new Array(count).fill(null);
-    const times = hasTime
-      ? this.decodeOptionalColumn(payload, state, count)
-      : new Array(count).fill(null);
-    const hrs = hasSensors
-      ? this.decodeOptionalColumn(payload, state, count)
-      : new Array(count).fill(null);
-    const cads = hasSensors
-      ? this.decodeOptionalColumn(payload, state, count)
-      : new Array(count).fill(null);
-    const powers = hasSensors
-      ? this.decodeOptionalColumn(payload, state, count)
-      : new Array(count).fill(null);
-    const atemps = hasSensors
-      ? this.decodeOptionalColumn(payload, state, count)
-      : new Array(count).fill(null);
+    const eles =
+      (flags & FLAG_ELE) !== 0
+        ? this.readOptionalDeltaColumn(data, state, count, ELE_SCALE)
+        : new Array(count).fill(null);
 
-    if (state.offset !== payload.byteLength) {
-      throw new InvalidFormatError('Trailing bytes found in GPXM 2.0 delta payload.');
+    const times =
+      (flags & FLAG_TIME) !== 0
+        ? this.readOptionalDeltaColumn(data, state, count, 1)
+        : new Array(count).fill(null);
+
+    let hrs;
+    let cads;
+    let powers;
+    let atemps;
+
+    if ((flags & FLAG_SENSORS) !== 0) {
+      hrs = this.readOptionalDeltaColumn(data, state, count, 1);
+      cads = this.readOptionalDeltaColumn(data, state, count, 1);
+      powers = this.readOptionalDeltaColumn(data, state, count, 1);
+      atemps = this.readOptionalDeltaColumn(data, state, count, 1);
+    } else {
+      hrs = new Array(count).fill(null);
+      cads = new Array(count).fill(null);
+      powers = new Array(count).fill(null);
+      atemps = new Array(count).fill(null);
     }
 
     const points = new Array(count);
     for (let i = 0; i < count; i++) {
       points[i] = {
-        lat: Number(lats[i]) / LAT_LON_SCALE,
-        lon: Number(lons[i]) / LAT_LON_SCALE,
-        ele: eles[i] !== null ? Number(eles[i]) / ELE_SCALE : null,
-        time: times[i] !== null ? Number(times[i]) : null,
-        hr: hrs[i] !== null ? Number(hrs[i]) : null,
-        cad: cads[i] !== null ? Number(cads[i]) : null,
-        power: powers[i] !== null ? Number(powers[i]) : null,
-        atemp: atemps[i] !== null ? Number(atemps[i]) / TEMP_SCALE : null,
+        lat: lats[i],
+        lon: lons[i],
+        ele: eles[i],
+        time: times[i],
+        hr: hrs[i],
+        cad: cads[i],
+        power: powers[i],
+        atemp: atemps[i],
       };
+    }
+
+    return { creator, name, type, points };
+  }
+
+  parseGpx(xml) {
+    const gpxMatch = xml.match(/<gpx\b([^>]*)>/i);
+    if (!gpxMatch) {
+      throw new InvalidFormatError('Invalid GPX XML payload.');
+    }
+
+    const creator = this.getAttr(gpxMatch[1], 'creator');
+    let name = '';
+    let type = '';
+
+    const trkMatch = xml.match(/<trk\b[^>]*>([\s\S]*?)<\/trk>/i);
+    if (trkMatch) {
+      const head = trkMatch[1].split(/<trkseg\b/i)[0] || '';
+      name = this.extractTagText(head, ['name']) || '';
+      type = this.extractTagText(head, ['type']) || '';
+    }
+
+    const points = [];
+    const ptRe = /<trkpt\b([^>]*)(?:\/>|>([\s\S]*?)<\/trkpt>)/gi;
+    let m;
+    while ((m = ptRe.exec(xml)) !== null) {
+      const lat = Number(this.getAttr(m[1], 'lat'));
+      const lon = Number(this.getAttr(m[1], 'lon'));
+      const body = m[2] || '';
+
+      const eleText = this.extractTagText(body, ['ele']);
+      const timeText = this.extractTagText(body, ['time']);
+      const hrText = this.extractTagText(body, ['hr']);
+      const cadText = this.extractTagText(body, ['cad', 'cadence']);
+      const powerText = this.extractTagText(body, ['power', 'PowerInWatts']);
+      const atempText = this.extractTagText(body, ['atemp', 'temp']);
+
+      const parsedTime = timeText ? Math.floor(Date.parse(timeText) / 1000) : NaN;
+
+      points.push({
+        lat,
+        lon,
+        ele: eleText !== null && eleText !== '' && !Number.isNaN(Number(eleText)) ? Number(eleText) : null,
+        time: Number.isFinite(parsedTime) ? parsedTime : null,
+        hr: hrText !== null && hrText !== '' && !Number.isNaN(Number(hrText)) ? Math.round(Number(hrText)) : null,
+        cad: cadText !== null && cadText !== '' && !Number.isNaN(Number(cadText)) ? Math.round(Number(cadText)) : null,
+        power: powerText !== null && powerText !== '' && !Number.isNaN(Number(powerText)) ? Math.round(Number(powerText)) : null,
+        atemp: atempText !== null && atempText !== '' && !Number.isNaN(Number(atempText)) ? Math.round(Number(atempText)) : null,
+      });
     }
 
     return { creator, name, type, points };
   }
 
   buildGpxXml(track) {
-    const creator = escapeXml(track.creator || 'GPXM 2.0');
-    const name = track.name || '';
-    const type = track.type || '';
-    const points = track.points || [];
-
-    let hasTpx = false;
-    let hasPower = false;
-    for (const point of points) {
-      if (point.hr !== null || point.cad !== null || point.atemp !== null) {
-        hasTpx = true;
-      }
-      if (point.power !== null) {
-        hasPower = true;
-      }
-    }
-
-    const lines = [];
-    lines.push('<?xml version="1.0" encoding="UTF-8"?>');
-
-    let rootTag = `<gpx version="1.1" creator="${creator}" xmlns="http://www.topografix.com/GPX/1/1"`;
-    if (hasTpx) {
-      rootTag += ' xmlns:gpxtpx="http://www.garmin.com/xmlschemas/TrackPointExtension/v1"';
-    }
-    if (hasPower) {
-      rootTag += ' xmlns:pwr="http://www.garmin.com/xmlschemas/PowerExtension/v1"';
-    }
-    rootTag += '>';
-    lines.push(rootTag);
-    lines.push('  <trk>');
-
-    if (name !== '') {
-      lines.push(`    <name>${escapeXml(name)}</name>`);
-    }
-    if (type !== '') {
-      lines.push(`    <type>${escapeXml(type)}</type>`);
-    }
-
+    const creator = this.escapeXml(track.creator || 'GPXM');
+    const name = this.escapeXml(track.name || '');
+    const type = this.escapeXml(track.type || '');
+    const lines = [
+      '<?xml version="1.0" encoding="UTF-8"?>',
+      `<gpx version="1.1" creator="${creator}" xmlns="http://www.topografix.com/GPX/1/1" xmlns:gpxtpx="http://www.garmin.com/xmlschemas/TrackPointExtension/v1">`,
+      '  <trk>',
+    ];
+    if (name) lines.push(`    <name>${name}</name>`);
+    if (type) lines.push(`    <type>${type}</type>`);
     lines.push('    <trkseg>');
-    for (const point of points) {
-      const lat = Number(point.lat).toFixed(7);
-      const lon = Number(point.lon).toFixed(7);
+
+    for (const pt of track.points || []) {
+      const lat = Number(pt.lat).toFixed(7);
+      const lon = Number(pt.lon).toFixed(7);
+      const hasSensors = pt.hr != null || pt.cad != null || pt.power != null || pt.atemp != null;
+
+      if (pt.ele == null && pt.time == null && !hasSensors) {
+        lines.push(`      <trkpt lat="${lat}" lon="${lon}"/>`);
+        continue;
+      }
+
       lines.push(`      <trkpt lat="${lat}" lon="${lon}">`);
-
-      if (point.ele !== null) {
-        lines.push(`        <ele>${Number(point.ele).toFixed(1)}</ele>`);
+      if (pt.ele != null) {
+        lines.push(`        <ele>${Number(pt.ele.toFixed(2))}</ele>`);
       }
-      if (point.time !== null) {
-        lines.push(`        <time>${formatIsoSeconds(point.time)}</time>`);
+      if (pt.time != null) {
+        const iso = new Date(pt.time * 1000).toISOString().replace('.000Z', 'Z');
+        lines.push(`        <time>${iso}</time>`);
       }
-
-      const pointHasTpx = point.hr !== null || point.cad !== null || point.atemp !== null;
-      if (pointHasTpx || point.power !== null) {
+      if (hasSensors) {
         lines.push('        <extensions>');
-        if (pointHasTpx) {
+        if (pt.power != null) lines.push(`          <power>${Math.round(pt.power)}</power>`);
+        if (pt.hr != null || pt.cad != null || pt.atemp != null) {
           lines.push('          <gpxtpx:TrackPointExtension>');
-          if (point.atemp !== null) {
-            lines.push(`            <gpxtpx:atemp>${Number(point.atemp).toFixed(1)}</gpxtpx:atemp>`);
-          }
-          if (point.hr !== null) {
-            lines.push(`            <gpxtpx:hr>${Math.trunc(point.hr)}</gpxtpx:hr>`);
-          }
-          if (point.cad !== null) {
-            lines.push(`            <gpxtpx:cad>${Math.trunc(point.cad)}</gpxtpx:cad>`);
-          }
+          if (pt.hr != null) lines.push(`            <gpxtpx:hr>${Math.round(pt.hr)}</gpxtpx:hr>`);
+          if (pt.cad != null) lines.push(`            <gpxtpx:cad>${Math.round(pt.cad)}</gpxtpx:cad>`);
+          if (pt.atemp != null) lines.push(`            <gpxtpx:atemp>${Math.round(pt.atemp)}</gpxtpx:atemp>`);
           lines.push('          </gpxtpx:TrackPointExtension>');
-        }
-        if (point.power !== null) {
-          lines.push(`          <pwr:PowerInWatts>${Math.trunc(point.power)}</pwr:PowerInWatts>`);
         }
         lines.push('        </extensions>');
       }
-
       lines.push('      </trkpt>');
     }
-    lines.push('    </trkseg>');
-    lines.push('  </trk>');
-    lines.push('</gpx>');
 
-    return `${lines.join('\n')}\n`;
+    lines.push('    </trkseg>', '  </trk>', '</gpx>', '');
+    return lines.join('\n');
   }
 
-  extractSensors(node, point) {
-    for (let i = 0; i < node.childNodes.length; i++) {
-      const child = node.childNodes[i];
-      if (child.nodeType !== 1) {
-        continue;
-      }
-
-      const ns = child.namespaceURI || '';
-      const name = child.localName || '';
-      const text = (child.textContent || '').trim();
-
-      if (TRACK_POINT_EXT_NAMESPACES.has(ns)) {
-        if (name === 'hr' && text !== '') {
-          point.hr = Number.parseInt(text, 10);
-        } else if (name === 'cad' && text !== '') {
-          point.cad = Number.parseInt(text, 10);
-        } else if (name === 'atemp' && text !== '') {
-          point.atemp = Number.parseFloat(text);
-        }
-      } else if (ns === GARMIN_POWER_NAMESPACE && name === 'PowerInWatts' && text !== '') {
-        point.power = Number.parseInt(text, 10);
-      } else if (ns === CLUETRUST_NAMESPACE) {
-        if (name === 'hr' && text !== '') {
-          point.hr = Number.parseInt(text, 10);
-        } else if (name === 'cadence' && text !== '') {
-          point.cad = Number.parseInt(text, 10);
-        } else if (name === 'temp' && text !== '') {
-          point.atemp = Number.parseFloat(text);
-        }
-      } else if (name === 'power' && text !== '') {
-        point.power = Number.parseInt(text, 10);
-      }
-
-      if (child.childNodes.length > 0) {
-        this.extractSensors(child, point);
-      }
-    }
-  }
-
-  encodeRequiredColumn(values, target) {
-    let prev = 0n;
-    for (const value of values) {
-      encodeSigned(value - prev, target);
-      prev = value;
-    }
-  }
-
-  decodeRequiredColumn(data, state, count) {
-    const values = new Array(count);
-    let prev = 0n;
-    for (let i = 0; i < count; i++) {
-      const current = prev + decodeSigned(data, state);
-      values[i] = current;
-      prev = current;
-    }
-    return values;
-  }
-
-  encodeOptionalColumn(values, target) {
-    const bitmapLength = Math.floor((values.length + 7) / 8);
-    const bitmap = new Uint8Array(bitmapLength);
-
+  hasAnyValue(values) {
     for (let i = 0; i < values.length; i++) {
-      if (values[i] !== null) {
-        bitmap[i >> 3] |= 1 << (i & 7);
-      }
+      if (values[i] !== null && values[i] !== undefined) return true;
     }
+    return false;
+  }
 
-    for (let i = 0; i < bitmapLength; i++) {
-      target.push(bitmap[i]);
+  writeUvarint(out, value) {
+    let v = BigInt(value);
+    if (v < 0n) throw new InvalidFormatError('Unsigned varint cannot be negative.');
+    while (v >= 0x80n) {
+      out.push(Number((v & 0x7fn) | 0x80n));
+      v >>= 7n;
     }
+    out.push(Number(v));
+  }
 
-    let prev = 0n;
-    for (const value of values) {
-      if (value === null) {
-        continue;
+  readUvarint(data, state) {
+    let result = 0n;
+    let shift = 0n;
+    while (true) {
+      if (state.offset >= data.length || shift >= 64n) {
+        throw new InvalidFormatError('Malformed varint in GPXM payload.');
       }
-      encodeSigned(value - prev, target);
-      prev = value;
+      const byte = BigInt(data[state.offset++]);
+      result |= (byte & 0x7fn) << shift;
+      if ((byte & 0x80n) === 0n) return Number(result);
+      shift += 7n;
     }
   }
 
-  decodeOptionalColumn(data, state, count) {
-    const bitmapLength = Math.floor((count + 7) / 8);
-    if (state.offset + bitmapLength > data.byteLength) {
-      throw new InvalidFormatError('Unexpected end of column bitmap.');
+  writeSvarint(out, value) {
+    const v = BigInt(value);
+    const zigzag = (v << 1n) ^ (v >> 63n);
+    this.writeUvarint(out, zigzag & 0xffffffffffffffffn);
+  }
+
+  readSvarint(data, state) {
+    const u = BigInt(this.readUvarint(data, state));
+    return Number((u >> 1n) ^ -(u & 1n));
+  }
+
+  writeString(out, str) {
+    const bytes = textEncoder.encode(str || '');
+    this.writeUvarint(out, bytes.length);
+    for (let i = 0; i < bytes.length; i++) out.push(bytes[i]);
+  }
+
+  readString(data, state) {
+    const len = this.readUvarint(data, state);
+    if (state.offset + len > data.length) {
+      throw new InvalidFormatError('Unexpected end of payload reading string.');
+    }
+    const str = textDecoder.decode(data.subarray(state.offset, state.offset + len));
+    state.offset += len;
+    return str;
+  }
+
+  writeDeltaColumn(out, values, scale) {
+    let prev = 0;
+    for (let i = 0; i < values.length; i++) {
+      const scaled = Math.round(Number(values[i]) * scale);
+      this.writeSvarint(out, scaled - prev);
+      prev = scaled;
+    }
+  }
+
+  readDeltaColumn(data, state, count, scale) {
+    const out = new Array(count);
+    let prev = 0;
+    for (let i = 0; i < count; i++) {
+      const val = prev + this.readSvarint(data, state);
+      prev = val;
+      out[i] = scale === 1 ? val : val / scale;
+    }
+    return out;
+  }
+
+  writeOptionalDeltaColumn(out, values, count, scale) {
+    const bitmapLen = Math.ceil(count / 8);
+    const bitmap = new Uint8Array(bitmapLen);
+    const deltas = [];
+    let prev = 0;
+
+    for (let i = 0; i < count; i++) {
+      const v = values[i];
+      if (v === null || v === undefined) continue;
+      bitmap[i >> 3] |= 1 << (i & 7);
+      const scaled = Math.round(Number(v) * scale);
+      this.writeSvarint(deltas, scaled - prev);
+      prev = scaled;
     }
 
-    const bitmap = data.subarray(state.offset, state.offset + bitmapLength);
-    state.offset += bitmapLength;
+    for (let i = 0; i < bitmap.length; i++) out.push(bitmap[i]);
+    for (let i = 0; i < deltas.length; i++) out.push(deltas[i]);
+  }
 
-    const values = new Array(count);
-    let prev = 0n;
+  readOptionalDeltaColumn(data, state, count, scale) {
+    const bitmapLen = Math.ceil(count / 8);
+    if (state.offset + bitmapLen > data.length) {
+      throw new InvalidFormatError('Unexpected end of payload reading presence bitmap.');
+    }
+    const bitmap = data.subarray(state.offset, state.offset + bitmapLen);
+    state.offset += bitmapLen;
+
+    const out = new Array(count);
+    let prev = 0;
     for (let i = 0; i < count; i++) {
-      const present = (bitmap[i >> 3] & (1 << (i & 7))) !== 0;
-      if (!present) {
-        values[i] = null;
+      if ((bitmap[i >> 3] & (1 << (i & 7))) === 0) {
+        out[i] = null;
         continue;
       }
-      const current = prev + decodeSigned(data, state);
-      values[i] = current;
-      prev = current;
+      const val = prev + this.readSvarint(data, state);
+      prev = val;
+      out[i] = scale === 1 ? val : val / scale;
     }
+    return out;
+  }
 
-    return values;
+  getAttr(tagAttrs, name) {
+    const match = tagAttrs.match(new RegExp(`${name}\\s*=\\s*["']([^"']*)["']`));
+    return match ? match[1] : '';
+  }
+
+  extractTagText(block, localNames) {
+    for (const name of localNames) {
+      const re = new RegExp(`<(?:[\\w-]+:)?${name}\\b[^>]*>([^<]*)<\\/(?:[\\w-]+:)?${name}>`, 'i');
+      const m = block.match(re);
+      if (m) return m[1].trim();
+    }
+    return null;
+  }
+
+  escapeXml(str) {
+    return String(str)
+      .replace(/&/g, '&amp;')
+      .replace(/</g, '&lt;')
+      .replace(/>/g, '&gt;')
+      .replace(/"/g, '&quot;')
+      .replace(/'/g, '&apos;');
   }
 }

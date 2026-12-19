@@ -49,12 +49,12 @@ fn encode_polyline_value(value: i64, out: &mut String) {
 pub fn to_csv(track: &Track) -> String {
     let mut out = String::from("lat,lon,ele,time,hr,cad,power,atemp\n");
     for p in &track.points {
-        let ele = p.ele.map(|v| format!("{:.1}", v)).unwrap_or_default();
+        let ele = p.ele.map(|v| format!("{v:.1}")).unwrap_or_default();
         let ts = p.time.map(format_iso_utc).unwrap_or_default();
         let hr = p.hr.map(|v| v.to_string()).unwrap_or_default();
         let cad = p.cad.map(|v| v.to_string()).unwrap_or_default();
         let power = p.power.map(|v| v.to_string()).unwrap_or_default();
-        let atemp = p.atemp.map(|v| format!("{:.1}", v)).unwrap_or_default();
+        let atemp = p.atemp.map(|v| v.to_string()).unwrap_or_default();
         out.push_str(&format!(
             "{:.7},{:.7},{},{},{},{},{},{}\n",
             p.lat, p.lon, ele, ts, hr, cad, power, atemp

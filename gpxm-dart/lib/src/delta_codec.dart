@@ -2,6 +2,7 @@ import 'dart:typed_data';
 
 import 'exceptions.dart';
 import 'header.dart';
+import 'options.dart';
 import 'varint.dart';
 
 class GpxmPoint {
@@ -275,27 +276,57 @@ class GpxmDeltaCodec {
     );
   }
 
-  GpxmDeltaPayload encodeTrack(GpxmTrack track, {bool includeSensors = false}) {
+  GpxmDeltaPayload encodeTrack(
+    GpxmTrack track, {
+    bool includeSensors = false,
+    GpxmOptions? options,
+  }) {
+    final opts = options ??
+        GpxmOptions(
+          includeEle: true,
+          includeTime: true,
+          includeSensors: includeSensors,
+        );
+
     final points = track.points;
     var hasEle = false;
     var hasTime = false;
-    var hasSensors = false;
+    var hasHr = false;
+    var hasCad = false;
+    var hasPower = false;
+    var hasAtemp = false;
+
+    final keepHr =
+        opts.includeSensors && !opts.stripExtensions && !opts.removeHeartRate;
+    final keepCad =
+        opts.includeSensors && !opts.stripExtensions && !opts.removeCadence;
+    final keepPower =
+        opts.includeSensors && !opts.stripExtensions && !opts.removePower;
+    final keepAtemp =
+        opts.includeSensors && !opts.stripExtensions && !opts.removeTemperature;
 
     for (final point in points) {
-      if (point.ele != null) {
+      if (opts.includeEle && point.ele != null) {
         hasEle = true;
       }
-      if (point.time != null) {
+      if (opts.includeTime && point.time != null) {
         hasTime = true;
       }
-      if (includeSensors &&
-          (point.hr != null ||
-              point.cad != null ||
-              point.power != null ||
-              point.atemp != null)) {
-        hasSensors = true;
+      if (keepHr && point.hr != null) {
+        hasHr = true;
+      }
+      if (keepCad && point.cad != null) {
+        hasCad = true;
+      }
+      if (keepPower && point.power != null) {
+        hasPower = true;
+      }
+      if (keepAtemp && point.atemp != null) {
+        hasAtemp = true;
       }
     }
+
+    final hasSensors = hasHr || hasCad || hasPower || hasAtemp;
 
     var flags = GpxmHeader.flagDelta;
     if (hasEle) {
@@ -326,13 +357,17 @@ class GpxmDeltaCodec {
     for (final point in points) {
       lats.add((point.lat * _latLonScale).round());
       lons.add((point.lon * _latLonScale).round());
-      eles.add(point.ele != null ? (point.ele! * _eleScale).round() : null);
-      times.add(point.time);
-      hrs.add(point.hr);
-      cads.add(point.cad);
-      powers.add(point.power);
+      eles.add(
+        hasEle && point.ele != null ? (point.ele! * _eleScale).round() : null,
+      );
+      times.add(hasTime ? point.time : null);
+      hrs.add(hasHr ? point.hr : null);
+      cads.add(hasCad ? point.cad : null);
+      powers.add(hasPower ? point.power : null);
       atemps.add(
-        point.atemp != null ? (point.atemp! * _tempScale).round() : null,
+        hasAtemp && point.atemp != null
+            ? (point.atemp! * _tempScale).round()
+            : null,
       );
     }
 
@@ -635,7 +670,7 @@ class GpxmDeltaCodec {
       content = content.substring(0, content.length - 1).trim();
     }
 
-    var nameEnd = content.indexOf(RegExp(r'\s'));
+    final nameEnd = content.indexOf(RegExp(r'\s'));
     final tagName = nameEnd == -1 ? content : content.substring(0, nameEnd);
     final attrs = <String, String>{};
 

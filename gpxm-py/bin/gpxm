@@ -5,270 +5,426 @@ import json
 import sys
 from pathlib import Path
 
-sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+ROOT = Path(__file__).resolve().parent.parent
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
 
-from gpxm import (
-    DEFAULT_LEVEL,
-    GPXM,
-    HEADER_SIZE,
-    HEADER_VERSION_1,
-    HEADER_VERSION_2,
-    GPXMError,
-    InvalidFormatError,
-    Options,
-)
+from gpxm import GPXM, Header, InvalidFormatError, Options
+from gpxm.encoder import Encoder
+from gpxm.header import HEADER_SIZE, VERSION_1, VERSION_2
 
 
 def print_usage() -> None:
-    sys.stderr.write(
-        "Usage:\n"
-        "  gpxm encode <input.gpx> [output.gpxm] [options]\n"
-        "  gpxm compress <input.gpx> [output.gpxm] [options]\n"
-        "  gpxm upgrade <input.gpxm> [output.gpxm] [--with-sensors] [--level <0-9>]\n"
-        "  gpxm decode <input.gpxm> <output.gpx>\n"
-        "  gpxm export <geojson|polyline|csv> <input.gpxm> [output]\n"
-        "  gpxm verify <input.gpxm>\n"
-        "  gpxm info <input.gpxm> [--json]\n\n"
-        "Options:\n"
-        "  --v2                 Encode using GPXM 2.0 delta binary format\n"
-        "  --version <1|2>      Select format version (default: 1)\n"
-        "  --with-sensors       Include sensor columns in GPXM 2.0\n"
-        "  --preserve           Keep all original GPX bytes (v1 default)\n"
-        "  --clean              Remove sensor extensions (v1)\n"
-        "  --strip-extensions   Remove all GPX <extensions> elements (v1)\n"
-        "  --remove <list>      Comma-separated: heart-rate,cadence,power,temperature,sensors,vendor\n"
-        "  --level <0-9>        Compression level (default: 6)\n"
-        "  --json               Output info as JSON\n"
-    )
+    print("Usage:", file=sys.stderr)
+    print("  gpxm encode <input.gpx|dir> [output.gpxm|dir] [options]", file=sys.stderr)
+    print("  gpxm compress <input.gpx|dir> [output.gpxm|dir] [options]", file=sys.stderr)
+    print("  gpxm upgrade <input.gpxm|dir> [output.gpxm|dir] [options]", file=sys.stderr)
+    print("  gpxm decode <input.gpxm|dir> <output.gpx|dir> [--recursive] [--overwrite]", file=sys.stderr)
+    print("  gpxm export <geojson|polyline|csv> <input.gpxm|dir> [output|dir] [--recursive] [--overwrite]", file=sys.stderr)
+    print("  gpxm verify <input.gpxm|dir> [--recursive]", file=sys.stderr)
+    print("  gpxm stats <input.gpxm> [--json]", file=sys.stderr)
+    print("  gpxm info <input.gpxm> [--json]", file=sys.stderr)
+    print("  gpxm version [--json]", file=sys.stderr)
+    print("", file=sys.stderr)
+    print("Options:", file=sys.stderr)
+    print("  --v2 | --version <1|2>   Select GPXM format version", file=sys.stderr)
+    print("  --preserve               Keep all XML data in v1.0", file=sys.stderr)
+    print("  --clean                  Remove sensor extensions", file=sys.stderr)
+    print("  --minimal                Drop sensors, elevation and time", file=sys.stderr)
+    print("  --strip-extensions       Drop all <extensions> blocks", file=sys.stderr)
+    print("  --with-sensors           Keep sensors in v2.0", file=sys.stderr)
+    print("  --no-ele                 Omit elevation column in v2.0", file=sys.stderr)
+    print("  --no-time                Omit timestamp column in v2.0", file=sys.stderr)
+    print("  --remove <list>          Comma list: hr,cad,power,atemp,sensors,vendor,ele,time", file=sys.stderr)
+    print("  --keep-sensors <list>    Comma list: hr,cad,power,atemp", file=sys.stderr)
+    print("  --level <0-9>            DEFLATE compression level", file=sys.stderr)
+    print("  -r, --recursive          Process subdirectories", file=sys.stderr)
+    print("  --overwrite              Overwrite existing output files", file=sys.stderr)
+    print("  --json                   JSON output for info, stats, version", file=sys.stderr)
 
 
-def default_output_path(input_path: str, extension: str) -> str:
-    path = Path(input_path)
-    return str(path.with_name(f"{path.stem}.{extension}"))
+def default_output_path(input_path: Path, ext: str) -> Path:
+    return input_path.with_suffix(f".{ext.lstrip('.')}")
 
 
-def parse_remove_list(raw: str, options: Options) -> None:
-    options.clean = True
-    items = [part.strip().lower() for part in raw.split(",") if part.strip()]
-    for item in items:
-        if item in ("heart-rate", "hr"):
-            options.remove_heart_rate = True
-        elif item in ("cadence", "cad"):
-            options.remove_cadence = True
-        elif item == "power":
-            options.remove_power = True
-        elif item in ("temperature", "temp"):
-            options.remove_temperature = True
-        elif item == "sensors":
-            options.remove_sensors = True
-        elif item == "vendor":
-            options.remove_vendor_metadata = True
-        else:
-            raise InvalidFormatError(f"Unknown remove target: {item}")
+def collect_files(directory: Path, ext: str, recursive: bool) -> list[Path]:
+    target_ext = f".{ext.lower().lstrip('.')}"
+    iterator = directory.rglob("*") if recursive else directory.iterdir()
+    return sorted(p for p in iterator if p.is_file() and p.suffix.lower() == target_ext)
 
 
-def parse_encode_args(args: list[str]) -> tuple[str, str, int, Options, int, bool]:
-    positionals: list[str] = []
-    options = Options.preserve()
-    level = DEFAULT_LEVEL
-    version = HEADER_VERSION_1
-    with_sensors = False
+def map_batch_output(input_file: Path, input_root: Path, output_root: Path, new_ext: str) -> Path:
+    rel = input_file.relative_to(input_root)
+    return (output_root / rel).with_suffix(f".{new_ext.lstrip('.')}")
+
+
+def format_summary(ok: int, skipped: int, failed: int, in_bytes: int, out_bytes: int) -> str:
+    saving = (1.0 - (out_bytes / in_bytes)) * 100.0 if in_bytes > 0 else 0.0
+    return f"Done: {ok} processed, {skipped} skipped, {failed} failed | {in_bytes} bytes -> {out_bytes} bytes ({saving:.1f}% saved)"
+
+
+def parse_encoding_flags(args: list[str]) -> tuple[list[str], int, int, Options, bool, bool]:
+    pos: list[str] = []
+    version = VERSION_1
+    level = Encoder.DEFAULT_LEVEL
+    opts = Options.preserve()
+    recursive = False
+    overwrite = False
 
     i = 0
     while i < len(args):
-        arg = args[i]
-        if arg == "--v2":
-            version = HEADER_VERSION_2
-        elif arg == "--version":
+        a = args[i]
+        if a == "--v2":
+            version = VERSION_2
+        elif a == "--preserve":
+            opts = Options.preserve()
+        elif a == "--clean":
+            opts = Options.clean_default()
+        elif a == "--minimal":
+            opts = Options.minimal()
+        elif a == "--strip-extensions":
+            opts = Options.strip_all_extensions()
+        elif a == "--with-sensors":
+            opts.include_sensors = True
+            opts.remove_heart_rate = False
+            opts.remove_cadence = False
+            opts.remove_power = False
+            opts.remove_temperature = False
+            opts.remove_sensors = False
+        elif a == "--no-ele":
+            opts.include_ele = False
+        elif a == "--no-time":
+            opts.include_time = False
+        elif a in ("-r", "--recursive"):
+            recursive = True
+        elif a == "--overwrite":
+            overwrite = True
+        elif a == "--remove":
+            i += 1
+            if i >= len(args):
+                raise InvalidFormatError("Missing value for --remove.")
+            opts.apply_remove_list(args[i])
+        elif a.startswith("--remove="):
+            opts.apply_remove_list(a[9:])
+        elif a == "--keep-sensors":
+            i += 1
+            if i >= len(args):
+                raise InvalidFormatError("Missing value for --keep-sensors.")
+            opts.apply_keep_sensors(args[i])
+        elif a.startswith("--keep-sensors="):
+            opts.apply_keep_sensors(a[15:])
+        elif a == "--version":
             i += 1
             if i >= len(args) or not args[i].isdigit():
                 raise InvalidFormatError("Format version must be 1 or 2.")
             version = int(args[i])
-        elif arg.startswith("--version="):
-            val = arg[10:]
+        elif a.startswith("--version="):
+            val = a[10:]
             if not val.isdigit():
                 raise InvalidFormatError("Format version must be 1 or 2.")
             version = int(val)
-        elif arg == "--with-sensors":
-            with_sensors = True
-        elif arg == "--preserve":
-            options = Options.preserve()
-        elif arg == "--clean":
-            options = Options.clean_default()
-        elif arg == "--strip-extensions":
-            options = Options.strip_extensions()
-        elif arg == "--remove":
-            i += 1
-            if i >= len(args):
-                raise InvalidFormatError("Missing value for --remove.")
-            parse_remove_list(args[i], options)
-        elif arg.startswith("--remove="):
-            parse_remove_list(arg[9:], options)
-        elif arg == "--level":
+        elif a == "--level":
             i += 1
             if i >= len(args) or not args[i].isdigit():
-                raise InvalidFormatError(
-                    "Compression level must be an integer between 0 and 9."
-                )
+                raise InvalidFormatError("Compression level must be between 0 and 9.")
             level = int(args[i])
-        elif arg.startswith("--level="):
-            val = arg[8:]
+        elif a.startswith("--level="):
+            val = a[8:]
             if not val.isdigit():
-                raise InvalidFormatError(
-                    "Compression level must be an integer between 0 and 9."
-                )
+                raise InvalidFormatError("Compression level must be between 0 and 9.")
             level = int(val)
-        elif arg.startswith("--"):
-            raise InvalidFormatError(f"Unknown option: {arg}")
+        elif a.startswith("-"):
+            raise InvalidFormatError(f"Unknown option: {a}")
         else:
-            positionals.append(arg)
+            pos.append(a)
         i += 1
 
-    if version not in (HEADER_VERSION_1, HEADER_VERSION_2):
+    if version not in (VERSION_1, VERSION_2):
         raise InvalidFormatError("Format version must be 1 or 2.")
 
-    if len(positionals) < 1:
-        raise InvalidFormatError("Missing input GPX file path.")
-
-    input_path = positionals[0]
-    output_path = (
-        positionals[1]
-        if len(positionals) > 1
-        else default_output_path(input_path, "gpxm")
-    )
-
-    return input_path, output_path, level, options, version, with_sensors
+    return pos, version, level, opts, recursive, overwrite
 
 
-def main(argv: list[str]) -> int:
-    if len(argv) < 3:
+def main() -> int:
+    if len(sys.argv) < 2:
         print_usage()
         return 1
 
-    command = argv[1]
-    gpxm = GPXM()
+    cmd = sys.argv[1]
+    client = GPXM()
 
-    try:
-        if command in ("encode", "compress"):
-            input_path, output_path, level, options, version, with_sensors = (
-                parse_encode_args(argv[2:])
-            )
-            header = (
-                gpxm.encode_v2_file(
-                    input_path, output_path, level=level, include_sensors=with_sensors
-                )
-                if version == HEADER_VERSION_2
-                else gpxm.encode_file(
-                    input_path, output_path, level=level, options=options
-                )
-            )
-            total = header.compressed_size + HEADER_SIZE
-            ratio = (
-                (header.compressed_size / header.original_size) * 100
-                if header.original_size > 0
-                else 0.0
-            )
-            print(
-                f"Encoded v{header.version}: {header.original_size} bytes -> "
-                f"{total} bytes ({ratio:.1f}%, flags: 0x{header.flags:02X}, "
-                f"crc32: {header.checksum:08X})"
-            )
-            return 0
+    if cmd in ("version", "--version", "-V"):
+        as_json = "--json" in sys.argv[2:]
+        info = GPXM.version_info()
+        if as_json:
+            print(json.dumps(info, indent=2))
+        else:
+            print(f"{info['name']} {info['version']} ({info['implementation']}, {info['runtime']})")
+            print(f"Formats: {', '.join(info['formats'])}")
+        return 0
 
-        if command == "upgrade":
-            positionals: list[str] = []
-            level = DEFAULT_LEVEL
-            with_sensors = False
-            i = 2
-            while i < len(argv):
-                if argv[i] == "--with-sensors":
-                    with_sensors = True
-                elif argv[i] == "--level" and i + 1 < len(argv) and argv[i + 1].isdigit():
-                    i += 1
-                    level = int(argv[i])
-                else:
-                    positionals.append(argv[i])
-                i += 1
-            if len(positionals) < 1:
-                raise InvalidFormatError("Missing input GPXM file path.")
-            input_path = positionals[0]
-            output_path = (
-                positionals[1]
-                if len(positionals) > 1
-                else default_output_path(input_path, "v2.gpxm")
-            )
-            header = gpxm.upgrade_file(
-                input_path, output_path, level=level, include_sensors=with_sensors
-            )
-            print(
-                f"Upgraded to v{header.version}: {header.original_size} bytes -> "
-                f"{header.compressed_size + HEADER_SIZE} bytes "
-                f"(flags: 0x{header.flags:02X}, crc32: {header.checksum:08X})"
-            )
-            return 0
+    if len(sys.argv) < 3:
+        print_usage()
+        return 1
 
-        if command == "decode":
-            if len(argv) < 4:
-                print_usage()
-                return 1
-            header = gpxm.decode_file(argv[2], argv[3])
-            print(f"Decoded v{header.version} -> {argv[3]} (crc32: {header.checksum:08X})")
-            return 0
+    if cmd in ("encode", "compress"):
+        pos, version, level, opts, recursive, overwrite = parse_encoding_flags(sys.argv[2:])
+        if not pos:
+            raise InvalidFormatError("Missing input GPX file or directory.")
+        input_path = Path(pos[0])
 
-        if command == "export":
-            if len(argv) < 4:
-                print_usage()
-                return 1
-            fmt = argv[2].lower()
-            input_path = argv[3]
-            ext = "txt" if fmt == "polyline" else fmt
-            output_path = (
-                argv[4] if len(argv) > 4 else default_output_path(input_path, ext)
-            )
-            gpxm.export_file(fmt, input_path, output_path)
-            print(f"Exported {fmt} -> {output_path}")
-            return 0
-
-        if command == "verify":
-            header = gpxm.verify_file(argv[2])
-            print(
-                f"OK (v{header.version}, {header.compressed_size + HEADER_SIZE} bytes, "
-                f"crc32: {header.checksum:08X})"
-            )
-            return 0
-
-        if command == "info":
-            as_json = "--json" in argv[3:]
-            header = gpxm.inspect_file(argv[2])
-            if as_json:
-                print(
-                    json.dumps(
-                        {
-                            "version": header.version,
-                            "flags": f"0x{header.flags:02X}",
-                            "originalSize": header.original_size,
-                            "compressedSize": header.compressed_size,
-                            "totalSize": header.compressed_size + HEADER_SIZE,
-                            "crc32": f"{header.checksum:08X}",
-                        },
-                        indent=2,
+        if input_path.is_dir():
+            output_root = Path(pos[1]) if len(pos) > 1 else input_path
+            files = collect_files(input_path, "gpx", recursive)
+            ok = skipped = failed = in_bytes = out_bytes = 0
+            for f in files:
+                target = map_batch_output(f, input_path, output_root, "gpxm")
+                if target.exists() and not overwrite:
+                    skipped += 1
+                    continue
+                try:
+                    raw = f.read_bytes()
+                    encoded = (
+                        client.encode_v2(raw, level=level, options=opts)
+                        if version == VERSION_2
+                        else client.encode(raw, level=level, options=opts)
                     )
-                )
-            else:
-                print(f"Version:         {header.version}")
-                print(f"Flags:           0x{header.flags:02X}")
-                print(f"Original Size:   {header.original_size} bytes")
-                print(f"Compressed Size: {header.compressed_size} bytes")
-                print(f"Total Size:      {header.compressed_size + HEADER_SIZE} bytes")
-                print(f"CRC-32:          {header.checksum:08X}")
-            return 0
+                    target.parent.mkdir(parents=True, exist_ok=True)
+                    target.write_bytes(encoded)
+                    in_bytes += len(raw)
+                    out_bytes += len(encoded)
+                    ok += 1
+                except Exception as exc:
+                    failed += 1
+                    print(f"Failed: {f} ({exc})", file=sys.stderr)
+            print(format_summary(ok, skipped, failed, in_bytes, out_bytes))
+            return 1 if failed > 0 else 0
 
-        print_usage()
-        return 1
-    except GPXMError as exc:
-        sys.stderr.write(f"Error: {exc}\n")
-        return 1
+        output_path = Path(pos[1]) if len(pos) > 1 else default_output_path(input_path, "gpxm")
+        if output_path.exists() and not overwrite and len(pos) > 1:
+            print(f"Skipped existing file: {output_path}")
+            return 0
+        raw = input_path.read_bytes()
+        encoded = (
+            client.encode_v2(raw, level=level, options=opts)
+            if version == VERSION_2
+            else client.encode(raw, level=level, options=opts)
+        )
+        output_path.parent.mkdir(parents=True, exist_ok=True)
+        output_path.write_bytes(encoded)
+        header = Header.from_binary(encoded)
+        total = header.compressed_size + HEADER_SIZE
+        ratio = (total / len(raw)) * 100.0 if raw else 0.0
+        print(
+            f"Encoded v{header.version}: {len(raw)} bytes -> {total} bytes ({ratio:.1f}%, flags: 0x{header.flags:02X}, crc32: {header.checksum:08X})"
+        )
+        return 0
+
+    if cmd == "upgrade":
+        pos, _, level, opts, recursive, overwrite = parse_encoding_flags(sys.argv[2:])
+        if not pos:
+            raise InvalidFormatError("Missing input GPXM file or directory.")
+        input_path = Path(pos[0])
+
+        if input_path.is_dir():
+            output_root = Path(pos[1]) if len(pos) > 1 else input_path
+            files = collect_files(input_path, "gpxm", recursive)
+            ok = skipped = failed = in_bytes = out_bytes = 0
+            for f in files:
+                target = (
+                    map_batch_output(f, input_path, output_root, "gpxm")
+                    if len(pos) > 1
+                    else default_output_path(f, "v2.gpxm")
+                )
+                if target.exists() and not overwrite:
+                    skipped += 1
+                    continue
+                try:
+                    raw = f.read_bytes()
+                    upgraded = client.upgrade(raw, level=level, options=opts)
+                    target.parent.mkdir(parents=True, exist_ok=True)
+                    target.write_bytes(upgraded)
+                    in_bytes += len(raw)
+                    out_bytes += len(upgraded)
+                    ok += 1
+                except Exception as exc:
+                    failed += 1
+                    print(f"Failed: {f} ({exc})", file=sys.stderr)
+            print(format_summary(ok, skipped, failed, in_bytes, out_bytes))
+            return 1 if failed > 0 else 0
+
+        output_path = Path(pos[1]) if len(pos) > 1 else default_output_path(input_path, "v2.gpxm")
+        raw = input_path.read_bytes()
+        upgraded = client.upgrade(raw, level=level, options=opts)
+        output_path.parent.mkdir(parents=True, exist_ok=True)
+        output_path.write_bytes(upgraded)
+        header = Header.from_binary(upgraded)
+        print(
+            f"Upgraded to v{header.version}: {len(raw)} bytes -> {len(upgraded)} bytes (flags: 0x{header.flags:02X}, crc32: {header.checksum:08X})"
+        )
+        return 0
+
+    if cmd == "decode":
+        recursive = "-r" in sys.argv[2:] or "--recursive" in sys.argv[2:]
+        overwrite = "--overwrite" in sys.argv[2:]
+        pos = [a for a in sys.argv[2:] if not a.startswith("-")]
+        if len(pos) < 2:
+            print_usage()
+            return 1
+        input_path = Path(pos[0])
+        output_path = Path(pos[1])
+
+        if input_path.is_dir():
+            files = collect_files(input_path, "gpxm", recursive)
+            ok = skipped = failed = in_bytes = out_bytes = 0
+            for f in files:
+                target = map_batch_output(f, input_path, output_path, "gpx")
+                if target.exists() and not overwrite:
+                    skipped += 1
+                    continue
+                try:
+                    raw = f.read_bytes()
+                    decoded = client.decode(raw)
+                    target.parent.mkdir(parents=True, exist_ok=True)
+                    target.write_bytes(decoded)
+                    in_bytes += len(raw)
+                    out_bytes += len(decoded)
+                    ok += 1
+                except Exception as exc:
+                    failed += 1
+                    print(f"Failed: {f} ({exc})", file=sys.stderr)
+            print(format_summary(ok, skipped, failed, in_bytes, out_bytes))
+            return 1 if failed > 0 else 0
+
+        raw = input_path.read_bytes()
+        header = Header.from_binary(raw)
+        decoded = client.decode(raw)
+        output_path.parent.mkdir(parents=True, exist_ok=True)
+        output_path.write_bytes(decoded)
+        print(f"Decoded v{header.version} -> {output_path} (crc32: {header.checksum:08X})")
+        return 0
+
+    if cmd == "export":
+        recursive = "-r" in sys.argv[2:] or "--recursive" in sys.argv[2:]
+        overwrite = "--overwrite" in sys.argv[2:]
+        pos = [a for a in sys.argv[2:] if not a.startswith("-")]
+        if len(pos) < 2:
+            print_usage()
+            return 1
+        fmt = pos[0].lower()
+        input_path = Path(pos[1])
+        ext = "txt" if fmt == "polyline" else fmt
+        if fmt not in ("geojson", "polyline", "csv"):
+            raise InvalidFormatError(f"Unsupported export format: {fmt}")
+
+        if input_path.is_dir():
+            output_root = Path(pos[2]) if len(pos) > 2 else input_path
+            files = collect_files(input_path, "gpxm", recursive)
+            ok = skipped = failed = in_bytes = out_bytes = 0
+            for f in files:
+                target = map_batch_output(f, input_path, output_root, ext)
+                if target.exists() and not overwrite:
+                    skipped += 1
+                    continue
+                try:
+                    raw = f.read_bytes()
+                    if fmt == "geojson":
+                        content = client.to_geojson(raw)
+                    elif fmt == "polyline":
+                        content = client.to_polyline(raw)
+                    else:
+                        content = client.to_csv(raw)
+                    encoded_out = content.encode("utf-8")
+                    target.parent.mkdir(parents=True, exist_ok=True)
+                    target.write_bytes(encoded_out)
+                    in_bytes += len(raw)
+                    out_bytes += len(encoded_out)
+                    ok += 1
+                except Exception as exc:
+                    failed += 1
+                    print(f"Failed: {f} ({exc})", file=sys.stderr)
+            print(format_summary(ok, skipped, failed, in_bytes, out_bytes))
+            return 1 if failed > 0 else 0
+
+        output_path = Path(pos[2]) if len(pos) > 2 else default_output_path(input_path, ext)
+        client.export_file(fmt, input_path, output_path)
+        print(f"Exported {fmt} -> {output_path}")
+        return 0
+
+    if cmd == "verify":
+        recursive = "-r" in sys.argv[2:] or "--recursive" in sys.argv[2:]
+        input_path = Path(sys.argv[2])
+        if input_path.is_dir():
+            files = collect_files(input_path, "gpxm", recursive)
+            ok = failed = 0
+            for f in files:
+                try:
+                    client.verify_file(f)
+                    ok += 1
+                except Exception as exc:
+                    failed += 1
+                    print(f"FAILED: {f} ({exc})", file=sys.stderr)
+            print(f"Verified: {ok} ok, {failed} failed")
+            return 1 if failed > 0 else 0
+        header = client.verify_file(input_path)
+        print(
+            f"OK (v{header.version}, {header.compressed_size + HEADER_SIZE} bytes, crc32: {header.checksum:08X})"
+        )
+        return 0
+
+    if cmd == "stats":
+        as_json = "--json" in sys.argv[3:]
+        stats = client.stats_file(sys.argv[2])
+        if as_json:
+            print(json.dumps(stats, indent=2))
+        else:
+            print(f"Version:   {stats['version']} (flags: {stats['flags']})")
+            if stats["name"]:
+                print(f"Name:      {stats['name']}")
+            if stats["type"]:
+                print(f"Type:      {stats['type']}")
+            print(f"Points:    {stats['points']}")
+            print(f"Distance:  {stats['distanceKm']:.3f} km")
+            if stats["elevation"] is not None:
+                el = stats["elevation"]
+                print(f"Elevation: min {el['min']:.1f} m, max {el['max']:.1f} m, +{el['gain']:.1f} m / -{el['loss']:.1f} m")
+            if stats["time"] is not None:
+                tm = stats["time"]
+                print(f"Time:      {tm['start']} -> {tm['end']} ({tm['durationSeconds']} s)")
+            if stats["sensors"]:
+                print(f"Sensors:   {', '.join(stats['sensors'].keys())}")
+            print(f"Size:      {stats['totalSize']} bytes (CRC-32: {stats['crc32']})")
+        return 0
+
+    if cmd == "info":
+        as_json = "--json" in sys.argv[3:]
+        header = client.inspect_file(sys.argv[2])
+        info = {
+            "version": header.version,
+            "flags": f"0x{header.flags:02X}",
+            "originalSize": header.original_size,
+            "compressedSize": header.compressed_size,
+            "totalSize": header.compressed_size + HEADER_SIZE,
+            "crc32": f"{header.checksum:08X}",
+        }
+        if as_json:
+            print(json.dumps(info, indent=2))
+        else:
+            print(f"Version:         {info['version']}")
+            print(f"Flags:           {info['flags']}")
+            print(f"Original Size:   {info['originalSize']} bytes")
+            print(f"Compressed Size: {info['compressedSize']} bytes")
+            print(f"Total Size:      {info['totalSize']} bytes")
+            print(f"CRC-32:          {info['crc32']}")
+        return 0
+
+    print_usage()
+    return 1
 
 
 if __name__ == "__main__":
-    raise SystemExit(main(sys.argv))
+    try:
+        raise SystemExit(main())
+    except Exception as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        raise SystemExit(1)

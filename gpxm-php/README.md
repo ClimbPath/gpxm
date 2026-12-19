@@ -7,6 +7,9 @@ Pure native PHP implementation of the GPXM 1.0 and 2.0 binary container formats.
 - Uses native PHP functions only (`gzdeflate()`, `gzinflate()`, `crc32()`, `DOMDocument`)
 - Shared core for both library and CLI usage
 - Backward-compatible support for GPXM 1.0 (`preserve` / `clean`) and GPXM 2.0 (columnar delta encoding)
+- Granular v2.0 column & sensor filtering (`--minimal`, `--no-ele`, `--no-time`, `--with-sensors`, `--keep-sensors`, `--remove`)
+- Batch directory processing (`--recursive`, `--overwrite`) for `encode`, `compress`, `upgrade`, `decode`, `export`, and `verify`
+- Track statistics (`stats`) and version reporting (`version` / `--version` / `-V`)
 - Direct export to GeoJSON, Encoded Polyline, and CSV
 
 ## Requirements
@@ -14,7 +17,7 @@ Pure native PHP implementation of the GPXM 1.0 and 2.0 binary container formats.
 - PHP 8.1 or higher
 - `zlib` extension enabled (standard in PHP)
 - `dom` / `libxml` extensions enabled (required for cleaning modes, GPXM 2.0 encoding, and decoding GPXM 1.0 tracks)
-- `json` extension enabled (standard in PHP, used for GeoJSON export and `info --json`)
+- `json` extension enabled (standard in PHP, used for GeoJSON export and `--json` outputs)
 
 ## Structure
 
@@ -50,7 +53,8 @@ gpxm-php/
 | Header | 18 bytes (`version = 0x01`, `flags = 0x00`) | 18 bytes (`version = 0x02`, bitfield `flags`) |
 | Payload | Raw XML bytes (compressed with raw DEFLATE) | Columnar (SoA) Delta + ZigZag + Varint (compressed with raw DEFLATE) |
 | Byte-for-byte XML restoration | Yes (in `preserve` mode) | No (rebuilds valid GPX 1.1 XML from numeric columns) |
-| Optional sensor data | Filtered via `Options` / `Cleaner` | Included via `--with-sensors` / `$includeSensors = true` |
+| Optional elevation / time | Filtered via `Options` / `Cleaner` | Controlled via `--no-ele`, `--no-time`, `--minimal`, or `Options` |
+| Optional sensor data | Filtered via `Options` / `Cleaner` | Included via `--with-sensors` or filtered via `--keep-sensors` / `--remove` |
 | Automatic detection on decode | Yes | Yes |
 
 ### GPXM 2.0 Header Flags
@@ -97,7 +101,7 @@ $decoded = $gpxm->decode($encoded);
 $headerFromMemory = $gpxm->inspect($encoded);
 ```
 
-### Cleaning with `Options` (GPXM 1.0)
+### Cleaning with `Options` (GPXM 1.0 & 2.0)
 
 ```php
 <?php
@@ -109,23 +113,20 @@ use GPXM\Options;
 
 $gpxm = new GPXM();
 
-$gpxm->encodeFile('route.gpx', 'route.gpxm', options: Options::preserve());
-$gpxm->encodeFile('route.gpx', 'route_clean.gpxm', options: Options::clean());
-$gpxm->encodeFile('route.gpx', 'route_min.gpxm', options: Options::stripExtensions());
+$gpxm->encode($gpxString, 6, Options::preserve());
+$gpxm->encode($gpxString, 6, Options::cleanDefault());
+$gpxm->encode($gpxString, 6, Options::stripExtensions());
 
-$options = new Options();
-$options->clean = true;
-$options->removeHeartRate = true;
-$options->removeCadence = true;
-$options->removePower = true;
-$options->removeTemperature = true;
-$options->removeSensors = false;
-$options->removeVendorMetadata = true;
+$minimalV2 = $gpxm->encodeV2($gpxString, 6, Options::minimal());
+$withSensorsV2 = $gpxm->encodeV2($gpxString, 6, Options::withSensors());
 
-$gpxm->encodeFile('route.gpx', 'route_custom.gpxm', level: 6, options: $options);
+$custom = (new Options())
+    ->applyKeepSensors('hr,power');
+$custom->includeTime = false;
+$customV2 = $gpxm->encodeV2($gpxString, 6, $custom);
 ```
 
-### GPXM 2.0, Upgrading, Verification, and Exports
+### GPXM 2.0, Upgrading, Verification, Stats, Version, and Exports
 
 ```php
 <?php
@@ -133,47 +134,62 @@ $gpxm->encodeFile('route.gpx', 'route_custom.gpxm', level: 6, options: $options)
 require __DIR__ . '/autoload.php';
 
 use GPXM\GPXM;
+use GPXM\Options;
 
 $gpxm = new GPXM();
 
-$gpxm->encodeV2File('route.gpx', 'route_v2.gpxm', level: 6, includeSensors: false);
-$gpxm->encodeV2File('route.gpx', 'route_v2_sensors.gpxm', level: 6, includeSensors: true);
+$encodedV2 = $gpxm->encodeV2($gpxString, 6, false);
+$encodedV2Sensors = $gpxm->encodeV2($gpxString, 6, true);
+$encodedV2Minimal = $gpxm->encodeV2($gpxString, 6, Options::minimal());
 
-$gpxm->upgradeFile('route_v1.gpxm', 'route_upgraded_v2.gpxm', level: 6, includeSensors: false);
+$upgraded = $gpxm->upgrade($encodedV1, 6, Options::withSensors());
 
-$verifiedHeader = $gpxm->verifyFile('route_v2.gpxm');
+$verifiedHeader = $gpxm->verify($encodedV2);
 $restoredXml = $gpxm->decode($encodedV2);
 
-$gpxm->exportFile('geojson', 'route_v2.gpxm', 'route.geojson');
-$gpxm->exportFile('polyline', 'route_v2.gpxm', 'route.txt');
-$gpxm->exportFile('csv', 'route_v2.gpxm', 'route.csv');
+$stats = $gpxm->stats($encodedV2);
+$version = GPXM::versionInfo();
+
+$geojson = $gpxm->toGeoJson($encodedV2);
+$polyline = $gpxm->toPolyline($encodedV2);
+$csv = $gpxm->toCsv($encodedV2);
 ```
 
 ## CLI Usage
 
 ```bash
-php bin/gpxm encode <input.gpx> [output.gpxm] [options]
-php bin/gpxm compress <input.gpx> [output.gpxm] [options]
-php bin/gpxm upgrade <input.gpxm> [output.gpxm] [--with-sensors] [--level <0-9>]
-php bin/gpxm decode <input.gpxm> <output.gpx>
-php bin/gpxm export <geojson|polyline|csv> <input.gpxm> [output]
-php bin/gpxm verify <input.gpxm>
+php bin/gpxm encode <input.gpx|dir> [output.gpxm|dir] [options]
+php bin/gpxm compress <input.gpx|dir> [output.gpxm|dir] [options]
+php bin/gpxm upgrade <input.gpxm|dir> [output.gpxm|dir] [options]
+php bin/gpxm decode <input.gpxm|dir> <output.gpx|dir> [--recursive] [--overwrite]
+php bin/gpxm export <geojson|polyline|csv> <input.gpxm|dir> [output|dir] [--recursive] [--overwrite]
+php bin/gpxm verify <input.gpxm|dir> [--recursive]
+php bin/gpxm stats <input.gpxm> [--json]
 php bin/gpxm info <input.gpxm> [--json]
+php bin/gpxm version [--json]
 ```
 
 If `[output.gpxm]` is omitted for `encode` or `compress`, the output file is written next to the input file with the `.gpxm` extension. For `upgrade`, the default output extension is `.v2.gpxm`. For `export`, the default output extension matches the format (`.geojson`, `.csv`, or `.txt` for `polyline`). Default compression level is `6`.
+
+When a directory is passed as input, the CLI runs in **batch mode** and prints a summary (processed, skipped, failed, and total byte savings). Existing output files are skipped unless `--overwrite` is provided.
 
 ### Options
 
 - `--v2`: Encode using GPXM 2.0 delta binary format
 - `--version <1|2>`: Select format version (default: `1`)
-- `--with-sensors`: Include sensor columns (`hr`, `cad`, `power`, `atemp`) in GPXM 2.0
 - `--preserve`: Keep all original GPX bytes (v1 default)
-- `--clean`: Remove sensor extensions (`heart-rate`, `cadence`, `power`, `temperature`, `sensors`) (v1)
-- `--strip-extensions`: Remove all GPX `<extensions>` elements (v1)
-- `--remove <list>`: Comma-separated custom list of targets: `heart-rate` (`hr`), `cadence` (`cad`), `power`, `temperature` (`temp`), `sensors`, `vendor` (v1)
+- `--clean`: Remove sensor extensions (`heart-rate`, `cadence`, `power`, `temperature`, `sensors`)
+- `--minimal`: Drop sensors, elevation (`ele`), and timestamps (`time`) for maximum compression
+- `--strip-extensions`: Remove all GPX `<extensions>` elements
+- `--with-sensors`: Include sensor columns (`hr`, `cad`, `power`, `atemp`) in GPXM 2.0
+- `--no-ele`: Omit elevation column (`ele`) in GPXM 2.0
+- `--no-time`: Omit timestamp column (`time`) in GPXM 2.0
+- `--remove <list>`: Comma-separated custom list of targets: `heart-rate` (`hr`), `cadence` (`cad`), `power`, `temperature` (`temp`, `atemp`), `sensors`, `vendor`, `ele`, `time`
+- `--keep-sensors <list>`: Keep only the specified sensors in GPXM 2.0: `hr`, `cad`, `power`, `atemp`
 - `--level <0-9>`: Compression level (default: `6`)
-- `--json`: Output `info` as JSON
+- `-r`, `--recursive`: Process subdirectories in batch mode
+- `--overwrite`: Overwrite existing output files
+- `--json`: Output `info`, `stats`, or `version` as JSON
 
 ### Examples
 
@@ -184,11 +200,19 @@ php bin/gpxm compress route.gpx --strip-extensions
 php bin/gpxm compress route.gpx --preserve --level 9
 
 php bin/gpxm compress route.gpx route_v2.gpxm --v2
+php bin/gpxm compress route.gpx route_v2_min.gpxm --v2 --minimal
 php bin/gpxm compress route.gpx route_v2_sensors.gpxm --v2 --with-sensors
-php bin/gpxm upgrade route_v1.gpxm route_v2.gpxm
+php bin/gpxm compress route.gpx route_v2_hr.gpxm --v2 --keep-sensors hr,power --no-time
+php bin/gpxm upgrade route_v1.gpxm route_v2.gpxm --with-sensors
+
+php bin/gpxm compress ./tracks ./archive --v2 --recursive --overwrite
+php bin/gpxm verify ./archive --recursive
+php bin/gpxm export geojson ./archive ./exports --recursive
 
 php bin/gpxm verify route_v2.gpxm
 php bin/gpxm info route_v2.gpxm --json
+php bin/gpxm stats route_v2.gpxm --json
+php bin/gpxm version --json
 php bin/gpxm export geojson route_v2.gpxm
 php bin/gpxm export polyline route_v2.gpxm
 php bin/gpxm export csv route_v2.gpxm
@@ -205,18 +229,22 @@ On Windows (PowerShell or CMD):
 
 ```powershell
 php "D:\Playground\gpxm\gpxm-php\bin\gpxm" compress "input.gpx" "output.gpxm" --v2
+php "D:\Playground\gpxm\gpxm-php\bin\gpxm" compress "input.gpx" "output_min.gpxm" --v2 --minimal
+php "D:\Playground\gpxm\gpxm-php\bin\gpxm" compress "input.gpx" "output_sensors.gpxm" --v2 --with-sensors
 php "D:\Playground\gpxm\gpxm-php\bin\gpxm" upgrade "output_v1.gpxm" "output_v2.gpxm"
 php "D:\Playground\gpxm\gpxm-php\bin\gpxm" verify "output.gpxm"
+php "D:\Playground\gpxm\gpxm-php\bin\gpxm" stats "output.gpxm" --json
+php "D:\Playground\gpxm\gpxm-php\bin\gpxm" info "output.gpxm" --json
 php "D:\Playground\gpxm\gpxm-php\bin\gpxm" export geojson "output.gpxm"
 php "D:\Playground\gpxm\gpxm-php\bin\gpxm" decode "output.gpxm" "restored.gpx"
-php "D:\Playground\gpxm\gpxm-php\bin\gpxm" info "output.gpxm" --json
+php "D:\Playground\gpxm\gpxm-php\bin\gpxm" version --json
 ```
 
 ## Error Handling
 
 All errors throw an exception extending `GPXM\Exceptions\GPXMException`:
 
-- `InvalidFormatException`: invalid header, magic bytes, version, flags, payload length, compression level, checksum mismatch, XML parsing/serialization error (including non-`<gpx>` root in v2), malformed varint/delta stream, unsupported export format, or unknown CLI option/`--remove` target
+- `InvalidFormatException`: invalid header, magic bytes, version, flags, payload length, compression level, checksum mismatch, XML parsing/serialization error (including non-`<gpx>` root in v2), malformed varint/delta stream, unsupported export format, or unknown CLI option/`--remove`/`--keep-sensors` target
 - `CompressionException`: failure during `gzdeflate()` or `gzinflate()`
 - `IOException`: file read or write failure
 

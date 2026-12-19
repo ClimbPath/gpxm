@@ -1,5 +1,7 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
+import 'dart:math' as math;
 import 'dart:typed_data';
 
 import 'decoder.dart';
@@ -9,13 +11,16 @@ import 'exporter.dart';
 import 'header.dart';
 import 'options.dart';
 
-class Gpxm {
+final class Gpxm {
+  static const String version = '2.0.0';
+  static const int defaultMaxOutputSize = 67108864;
+
   final GpxmEncoder _encoder;
   final GpxmDecoder _decoder;
   final GpxmExporter _exporter;
 
   Gpxm({
-    int maxOutputSize = GpxmDecoder.defaultMaxOutputSize,
+    int maxOutputSize = defaultMaxOutputSize,
     GpxmEncoder? encoder,
     GpxmDecoder? decoder,
     GpxmExporter? exporter,
@@ -24,11 +29,11 @@ class Gpxm {
         _exporter = exporter ?? GpxmExporter();
 
   Uint8List encode(
-    Uint8List gpxBytes, {
+    Uint8List gpxData, {
     int level = GpxmEncoder.defaultLevel,
     GpxmOptions? options,
   }) {
-    return _encoder.encode(gpxBytes, level: level, options: options);
+    return _encoder.encode(gpxData, level: level, options: options);
   }
 
   Uint8List encodeText(
@@ -36,22 +41,20 @@ class Gpxm {
     int level = GpxmEncoder.defaultLevel,
     GpxmOptions? options,
   }) {
-    return _encoder.encode(
-      Uint8List.fromList(utf8.encode(gpxText)),
-      level: level,
-      options: options,
-    );
+    return _encoder.encodeText(gpxText, level: level, options: options);
   }
 
   Uint8List encodeV2(
-    Uint8List gpxBytes, {
+    Uint8List gpxData, {
     int level = GpxmEncoder.defaultLevel,
     bool includeSensors = false,
+    GpxmOptions? options,
   }) {
     return _encoder.encodeV2(
-      gpxBytes,
+      gpxData,
       level: level,
       includeSensors: includeSensors,
+      options: options,
     );
   }
 
@@ -59,60 +62,214 @@ class Gpxm {
     String gpxText, {
     int level = GpxmEncoder.defaultLevel,
     bool includeSensors = false,
+    GpxmOptions? options,
   }) {
-    return _encoder.encodeV2(
-      Uint8List.fromList(utf8.encode(gpxText)),
+    return _encoder.encodeTextV2(
+      gpxText,
       level: level,
       includeSensors: includeSensors,
+      options: options,
     );
-  }
-
-  Future<Uint8List> decode(Uint8List gpxmData) {
-    return _decoder.decode(gpxmData);
-  }
-
-  Future<String> decodeText(Uint8List gpxmData) {
-    return _decoder.decodeText(gpxmData);
   }
 
   GpxmHeader inspect(Uint8List gpxmData) {
     return _decoder.inspect(gpxmData);
   }
 
+  Future<Uint8List> decode(Uint8List gpxmData) {
+    return _decoder.decode(gpxmData);
+  }
+
+  Future<String> decodeText(Uint8List gpxmData) async {
+    final bytes = await decode(gpxmData);
+    return utf8.decode(bytes);
+  }
+
   Future<GpxmHeader> verify(Uint8List gpxmData) async {
-    final result = await _decoder.decodeRaw(gpxmData);
-    return result.header;
+    final raw = await _decoder.decodeRaw(gpxmData);
+    return raw.header;
   }
 
   Future<Uint8List> upgrade(
-    Uint8List gpxmV1Data, {
+    Uint8List gpxmData, {
     int level = GpxmEncoder.defaultLevel,
     bool includeSensors = false,
+    GpxmOptions? options,
   }) async {
-    final result = await _decoder.decodeRaw(gpxmV1Data);
-    if (result.header.version == GpxmHeader.version2) {
-      return gpxmV1Data;
+    final raw = await _decoder.decodeRaw(gpxmData);
+
+    if (raw.header.version == GpxmHeader.version2) {
+      return gpxmData;
     }
+
     return _encoder.encodeV2(
-      result.payload,
+      raw.payload,
       level: level,
       includeSensors: includeSensors,
+      options: options,
     );
   }
 
-  Future<String> toGeoJson(Uint8List gpxmData) async {
+  Future<Map<String, dynamic>> stats(Uint8List gpxmData) async {
+    final raw = await _decoder.decodeRaw(gpxmData);
+    final header = raw.header;
     final track = await _decoder.decodeTrack(gpxmData);
-    return _exporter.toGeoJson(track);
+    final points = track.points;
+    final count = points.length;
+
+    var distanceMeters = 0.0;
+    double? minLat;
+    double? maxLat;
+    double? minLon;
+    double? maxLon;
+    double? minEle;
+    double? maxEle;
+    var eleGain = 0.0;
+    var eleLoss = 0.0;
+    double? prevEle;
+    int? startTime;
+    int? endTime;
+
+    final hrValues = <num>[];
+    final cadValues = <num>[];
+    final powerValues = <num>[];
+    final atempValues = <num>[];
+
+    for (var i = 0; i < count; i++) {
+      final pt = points[i];
+
+      minLat = minLat == null ? pt.lat : math.min(minLat, pt.lat);
+      maxLat = maxLat == null ? pt.lat : math.max(maxLat, pt.lat);
+      minLon = minLon == null ? pt.lon : math.min(minLon, pt.lon);
+      maxLon = maxLon == null ? pt.lon : math.max(maxLon, pt.lon);
+
+      if (i > 0) {
+        final prev = points[i - 1];
+        distanceMeters += _haversine(
+          prev.lat,
+          prev.lon,
+          pt.lat,
+          pt.lon,
+        );
+      }
+
+      if (pt.ele != null) {
+        final ele = pt.ele!;
+
+        minEle = minEle == null ? ele : math.min(minEle, ele);
+        maxEle = maxEle == null ? ele : math.max(maxEle, ele);
+
+        if (prevEle != null) {
+          final diff = ele - prevEle;
+
+          if (diff > 0) {
+            eleGain += diff;
+          } else if (diff < 0) {
+            eleLoss += diff.abs();
+          }
+        }
+
+        prevEle = ele;
+      }
+
+      if (pt.time != null) {
+        final ts = pt.time!;
+        startTime = startTime == null ? ts : math.min(startTime, ts);
+        endTime = endTime == null ? ts : math.max(endTime, ts);
+      }
+
+      if (pt.hr != null) hrValues.add(pt.hr!);
+      if (pt.cad != null) cadValues.add(pt.cad!);
+      if (pt.power != null) powerValues.add(pt.power!);
+      if (pt.atemp != null) atempValues.add(pt.atemp!);
+    }
+
+    final sensors = <String, Map<String, num>>{};
+
+    void addSensor(String key, List<num> vals) {
+      if (vals.isEmpty) return;
+
+      num minV = vals.first;
+      num maxV = vals.first;
+      double sum = 0;
+
+      for (final v in vals) {
+        if (v < minV) minV = v;
+        if (v > maxV) maxV = v;
+        sum += v.toDouble();
+      }
+
+      sensors[key] = {
+        'min': minV,
+        'max': maxV,
+        'avg': ((sum / vals.length) * 10).round() / 10,
+      };
+    }
+
+    addSensor('hr', hrValues);
+    addSensor('cad', cadValues);
+    addSensor('power', powerValues);
+    addSensor('atemp', atempValues);
+
+    final durationSeconds = (startTime != null && endTime != null)
+        ? math.max(0, endTime - startTime)
+        : null;
+
+    return {
+      'version': header.version,
+      'flags': '0x${header.flags.toRadixString(16).toUpperCase().padLeft(2, '0')}',
+      'originalSize': header.originalSize,
+      'compressedSize': header.compressedSize,
+      'totalSize': header.compressedSize + GpxmHeader.size,
+      'crc32': header.checksum.toRadixString(16).toUpperCase().padLeft(8, '0'),
+      'creator': track.creator,
+      'name': track.name,
+      'type': track.type,
+      'points': count,
+      'distanceKm': ((distanceMeters / 1000.0) * 1000).round() / 1000,
+      'bounds': count > 0
+          ? {
+              'minLat': minLat,
+              'maxLat': maxLat,
+              'minLon': minLon,
+              'maxLon': maxLon,
+            }
+          : null,
+      'elevation': (minEle != null && maxEle != null)
+          ? {
+              'min': (minEle * 100).round() / 100,
+              'max': (maxEle * 100).round() / 100,
+              'gain': (eleGain * 100).round() / 100,
+              'loss': (eleLoss * 100).round() / 100,
+            }
+          : null,
+      'time': (startTime != null && endTime != null)
+          ? {
+              'start': _formatIso(startTime),
+              'end': _formatIso(endTime),
+              'durationSeconds': durationSeconds,
+            }
+          : null,
+      'sensors': sensors,
+    };
+  }
+
+  Future<String> toGeoJson(Uint8List gpxmData) async {
+    return _exporter.toGeoJson(
+      await _decoder.decodeTrack(gpxmData),
+    );
   }
 
   Future<String> toPolyline(Uint8List gpxmData) async {
-    final track = await _decoder.decodeTrack(gpxmData);
-    return _exporter.toPolyline(track);
+    return _exporter.toPolyline(
+      await _decoder.decodeTrack(gpxmData),
+    );
   }
 
   Future<String> toCsv(Uint8List gpxmData) async {
-    final track = await _decoder.decodeTrack(gpxmData);
-    return _exporter.toCsv(track);
+    return _exporter.toCsv(
+      await _decoder.decodeTrack(gpxmData),
+    );
   }
 
   Future<GpxmHeader> encodeFile(
@@ -121,9 +278,11 @@ class Gpxm {
     int level = GpxmEncoder.defaultLevel,
     GpxmOptions? options,
   }) async {
-    final data = await _readFile(inputPath);
+    final data = await _readBytes(inputPath);
     final encoded = encode(data, level: level, options: options);
-    await _writeFile(outputPath, encoded);
+
+    await _writeBytes(outputPath, encoded);
+
     return GpxmHeader.fromBinary(encoded);
   }
 
@@ -132,23 +291,45 @@ class Gpxm {
     String outputPath, {
     int level = GpxmEncoder.defaultLevel,
     bool includeSensors = false,
+    GpxmOptions? options,
   }) async {
-    final data = await _readFile(inputPath);
+    final data = await _readBytes(inputPath);
+
     final encoded = encodeV2(
       data,
       level: level,
       includeSensors: includeSensors,
+      options: options,
     );
-    await _writeFile(outputPath, encoded);
+
+    await _writeBytes(outputPath, encoded);
+
     return GpxmHeader.fromBinary(encoded);
   }
 
-  Future<GpxmHeader> decodeFile(String inputPath, String outputPath) async {
-    final data = await _readFile(inputPath);
+  Future<GpxmHeader> decodeFile(
+    String inputPath,
+    String outputPath,
+  ) async {
+    final data = await _readBytes(inputPath);
     final header = GpxmHeader.fromBinary(data);
     final decoded = await decode(data);
-    await _writeFile(outputPath, decoded);
+
+    await _writeBytes(outputPath, decoded);
+
     return header;
+  }
+
+  Future<GpxmHeader> inspectFile(String inputPath) async {
+    return inspect(await _readBytes(inputPath));
+  }
+
+  Future<GpxmHeader> verifyFile(String inputPath) async {
+    return verify(await _readBytes(inputPath));
+  }
+
+  Future<Map<String, dynamic>> statsFile(String inputPath) async {
+    return stats(await _readBytes(inputPath));
   }
 
   Future<GpxmHeader> upgradeFile(
@@ -156,20 +337,20 @@ class Gpxm {
     String outputPath, {
     int level = GpxmEncoder.defaultLevel,
     bool includeSensors = false,
+    GpxmOptions? options,
   }) async {
-    final data = await _readFile(inputPath);
+    final data = await _readBytes(inputPath);
+
     final upgraded = await upgrade(
       data,
       level: level,
       includeSensors: includeSensors,
+      options: options,
     );
-    await _writeFile(outputPath, upgraded);
-    return GpxmHeader.fromBinary(upgraded);
-  }
 
-  Future<GpxmHeader> verifyFile(String inputPath) async {
-    final data = await _readFile(inputPath);
-    return verify(data);
+    await _writeBytes(outputPath, upgraded);
+
+    return GpxmHeader.fromBinary(upgraded);
   }
 
   Future<void> exportFile(
@@ -177,54 +358,107 @@ class Gpxm {
     String inputPath,
     String outputPath,
   ) async {
-    final data = await _readFile(inputPath);
-    final String content;
-    switch (format.toLowerCase()) {
+    final data = await _readBytes(inputPath);
+    final target = format.toLowerCase();
+
+    String content;
+
+    switch (target) {
       case 'geojson':
         content = await toGeoJson(data);
         break;
+
       case 'polyline':
         content = await toPolyline(data);
         break;
+
       case 'csv':
         content = await toCsv(data);
         break;
+
       default:
-        throw InvalidFormatException('Unsupported export format: $format');
+        throw InvalidFormatException(
+          'Unsupported export format: $format',
+        );
     }
-    await _writeFile(outputPath, Uint8List.fromList(utf8.encode(content)));
+
+    await _writeBytes(
+      outputPath,
+      Uint8List.fromList(utf8.encode(content)),
+    );
   }
 
-  Future<GpxmHeader> inspectFile(String inputPath) async {
-    try {
-      final file = File(inputPath);
-      final raf = await file.open();
-      try {
-        final bytes = await raf.read(GpxmHeader.size);
-        return GpxmHeader.fromBinary(bytes);
-      } finally {
-        await raf.close();
-      }
-    } on GpxmException {
-      rethrow;
-    } catch (error) {
-      throw GpxmIoException('Unable to read header from file: $error');
-    }
+  static Map<String, dynamic> versionInfo() {
+    return {
+      'name': 'gpxm',
+      'version': version,
+      'implementation': 'gpxm-dart',
+      'runtime': 'Dart ${Platform.version.split(' ').first}',
+      'formats': ['1.0', '2.0'],
+    };
   }
 
-  Future<Uint8List> _readFile(String path) async {
+  Future<Uint8List> _readBytes(String path) async {
     try {
       return await File(path).readAsBytes();
-    } catch (error) {
-      throw GpxmIoException('Failed to read file: $error');
+    } on FileSystemException catch (e) {
+      throw GpxmIoException(
+        'Failed to read file $path: ${e.message}',
+      );
     }
   }
 
-  Future<void> _writeFile(String path, Uint8List content) async {
+  Future<void> _writeBytes(
+    String path,
+    Uint8List data,
+  ) async {
     try {
-      await File(path).writeAsBytes(content, flush: true);
-    } catch (error) {
-      throw GpxmIoException('Failed to write file: $error');
+      final file = File(path);
+
+      await file.parent.create(recursive: true);
+      await file.writeAsBytes(data, flush: true);
+    } on FileSystemException catch (e) {
+      throw GpxmIoException(
+        'Failed to write file $path: ${e.message}',
+      );
     }
+  }
+
+  String _formatIso(int timestamp) {
+    final dt = DateTime.fromMillisecondsSinceEpoch(
+      timestamp * 1000,
+      isUtc: true,
+    );
+
+    final y = dt.year.toString().padLeft(4, '0');
+    final m = dt.month.toString().padLeft(2, '0');
+    final d = dt.day.toString().padLeft(2, '0');
+    final h = dt.hour.toString().padLeft(2, '0');
+    final min = dt.minute.toString().padLeft(2, '0');
+    final s = dt.second.toString().padLeft(2, '0');
+
+    return '$y-$m-${d}T$h:$min:${s}Z';
+  }
+
+  double _haversine(
+    double lat1,
+    double lon1,
+    double lat2,
+    double lon2,
+  ) {
+    const r = 6371000.0;
+
+    final p1 = lat1 * math.pi / 180.0;
+    final p2 = lat2 * math.pi / 180.0;
+    final dp = (lat2 - lat1) * math.pi / 180.0;
+    final dl = (lon2 - lon1) * math.pi / 180.0;
+
+    final a = math.sin(dp / 2) * math.sin(dp / 2) +
+        math.cos(p1) *
+            math.cos(p2) *
+            math.sin(dl / 2) *
+            math.sin(dl / 2);
+
+    return 2 * r * math.asin(math.min(1.0, math.sqrt(a)));
   }
 }

@@ -3,11 +3,25 @@
 
 declare(strict_types=1);
 
-require dirname(__DIR__) . '/autoload.php';
+$autoload = __DIR__ . '/../vendor/autoload.php';
+if (is_file($autoload)) {
+    require_once $autoload;
+} else {
+    require_once __DIR__ . '/../src/Exceptions/GPXMException.php';
+    require_once __DIR__ . '/../src/Exceptions/CompressionException.php';
+    require_once __DIR__ . '/../src/Exceptions/InvalidFormatException.php';
+    require_once __DIR__ . '/../src/Checksum.php';
+    require_once __DIR__ . '/../src/Header.php';
+    require_once __DIR__ . '/../src/Options.php';
+    require_once __DIR__ . '/../src/Cleaner.php';
+    require_once __DIR__ . '/../src/DeltaCodec.php';
+    require_once __DIR__ . '/../src/Encoder.php';
+    require_once __DIR__ . '/../src/Decoder.php';
+    require_once __DIR__ . '/../src/Exporter.php';
+    require_once __DIR__ . '/../src/GPXM.php';
+}
 
 use GPXM\Encoder;
-use GPXM\Exceptions\GPXMException;
-use GPXM\Exceptions\InvalidFormatException;
 use GPXM\GPXM;
 use GPXM\Header;
 use GPXM\Options;
@@ -15,139 +29,290 @@ use GPXM\Options;
 function printUsage(): void
 {
     fwrite(STDERR, "Usage:\n");
-    fwrite(STDERR, "  gpxm encode <input.gpx> [output.gpxm] [options]\n");
-    fwrite(STDERR, "  gpxm compress <input.gpx> [output.gpxm] [options]\n");
-    fwrite(STDERR, "  gpxm upgrade <input.gpxm> [output.gpxm] [--with-sensors] [--level <0-9>]\n");
-    fwrite(STDERR, "  gpxm decode <input.gpxm> <output.gpx>\n");
-    fwrite(STDERR, "  gpxm export <geojson|polyline|csv> <input.gpxm> [output]\n");
-    fwrite(STDERR, "  gpxm verify <input.gpxm>\n");
-    fwrite(STDERR, "  gpxm info <input.gpxm> [--json]\n\n");
+    fwrite(STDERR, "  gpxm encode <input.gpx|dir> [output.gpxm|dir] [options]\n");
+    fwrite(STDERR, "  gpxm compress <input.gpx|dir> [output.gpxm|dir] [options]\n");
+    fwrite(STDERR, "  gpxm upgrade <input.gpxm|dir> [output.gpxm|dir] [options]\n");
+    fwrite(STDERR, "  gpxm decode <input.gpxm|dir> <output.gpx|dir> [--recursive] [--overwrite]\n");
+    fwrite(STDERR, "  gpxm export <geojson|polyline|csv> <input.gpxm|dir> [output|dir] [--recursive] [--overwrite]\n");
+    fwrite(STDERR, "  gpxm verify <input.gpxm|dir> [--recursive]\n");
+    fwrite(STDERR, "  gpxm stats <input.gpxm> [--json]\n");
+    fwrite(STDERR, "  gpxm info <input.gpxm> [--json]\n");
+    fwrite(STDERR, "  gpxm version [--json]\n\n");
     fwrite(STDERR, "Options:\n");
-    fwrite(STDERR, "  --v2                 Encode using GPXM 2.0 delta binary format\n");
-    fwrite(STDERR, "  --version <1|2>      Select format version (default: 1)\n");
-    fwrite(STDERR, "  --with-sensors       Include sensor columns in GPXM 2.0\n");
-    fwrite(STDERR, "  --preserve           Keep all original GPX bytes (v1 default)\n");
-    fwrite(STDERR, "  --clean              Remove sensor extensions (v1)\n");
-    fwrite(STDERR, "  --strip-extensions   Remove all GPX <extensions> elements (v1)\n");
-    fwrite(STDERR, "  --remove <list>      Comma-separated: heart-rate,cadence,power,temperature,sensors,vendor\n");
-    fwrite(STDERR, "  --level <0-9>        Compression level (default: 6)\n");
-    fwrite(STDERR, "  --json               Output info as JSON\n");
+    fwrite(STDERR, "  --v2 | --version <1|2>   Select GPXM format version\n");
+    fwrite(STDERR, "  --preserve               Keep all XML data in v1.0\n");
+    fwrite(STDERR, "  --clean                  Remove sensor extensions\n");
+    fwrite(STDERR, "  --minimal                Drop sensors, elevation and time\n");
+    fwrite(STDERR, "  --strip-extensions       Drop all <extensions> blocks\n");
+    fwrite(STDERR, "  --with-sensors           Keep sensors in v2.0\n");
+    fwrite(STDERR, "  --no-ele                 Omit elevation column in v2.0\n");
+    fwrite(STDERR, "  --no-time                Omit timestamp column in v2.0\n");
+    fwrite(STDERR, "  --remove <list>          Comma list: hr,cad,power,atemp,sensors,vendor,ele,time\n");
+    fwrite(STDERR, "  --keep-sensors <list>    Comma list: hr,cad,power,atemp\n");
+    fwrite(STDERR, "  --level <0-9>            DEFLATE compression level\n");
+    fwrite(STDERR, "  -r, --recursive          Process subdirectories\n");
+    fwrite(STDERR, "  --overwrite              Overwrite existing output files\n");
+    fwrite(STDERR, "  --json                   JSON output for info, stats, version\n");
 }
 
-function defaultOutputPath(string $inputPath, string $extension): string
+function defaultOutputPath(string $input, string $ext): string
 {
-    $info = pathinfo($inputPath);
-    $dir = isset($info['dirname']) && $info['dirname'] !== '.' ? $info['dirname'] . DIRECTORY_SEPARATOR : '';
-    return $dir . $info['filename'] . '.' . $extension;
+    $info = pathinfo($input);
+    $dir = $info['dirname'] ?? '';
+    $stem = $info['filename'] ?? 'output';
+    $name = $stem . '.' . $ext;
+    return ($dir !== '' && $dir !== '.') ? $dir . DIRECTORY_SEPARATOR . $name : $name;
 }
 
-function parseRemoveList(string $list, Options $options): void
+function collectFiles(string $dir, string $ext, bool $recursive): array
 {
-    $options->clean = true;
-    $items = array_filter(array_map('trim', explode(',', strtolower($list))));
+    $files = [];
+    $targetExt = strtolower(ltrim($ext, '.'));
+    $flags = \FilesystemIterator::SKIP_DOTS;
 
-    foreach ($items as $item) {
-        match ($item) {
-            'heart-rate', 'hr' => $options->removeHeartRate = true,
-            'cadence', 'cad' => $options->removeCadence = true,
-            'power' => $options->removePower = true,
-            'temperature', 'temp' => $options->removeTemperature = true,
-            'sensors' => $options->removeSensors = true,
-            'vendor' => $options->removeVendorMetadata = true,
-            default => throw new InvalidFormatException(sprintf('Unknown remove target: %s', $item)),
-        };
+    if ($recursive) {
+        $it = new \RecursiveIteratorIterator(new \RecursiveDirectoryIterator($dir, $flags));
+    } else {
+        $it = new \FilesystemIterator($dir, $flags);
+    }
+
+    foreach ($it as $entry) {
+        if (!$entry->isFile()) {
+            continue;
+        }
+        if (strtolower($entry->getExtension()) === $targetExt) {
+            $files[] = $entry->getPathname();
+        }
+    }
+
+    sort($files);
+    return $files;
+}
+
+function mapBatchOutput(string $inputFile, string $inputRoot, string $outputRoot, string $newExt): string
+{
+    $rootNorm = rtrim($inputRoot, '/\\');
+    $rel = ltrim(substr($inputFile, strlen($rootNorm)), '/\\');
+    $info = pathinfo($rel);
+    $subDir = $info['dirname'] ?? '';
+    $fileName = $info['filename'] . '.' . $newExt;
+    $outBase = rtrim($outputRoot, '/\\');
+    if ($subDir !== '' && $subDir !== '.') {
+        return $outBase . DIRECTORY_SEPARATOR . $subDir . DIRECTORY_SEPARATOR . $fileName;
+    }
+    return $outBase . DIRECTORY_SEPARATOR . $fileName;
+}
+
+function ensureParentDir(string $path): void
+{
+    $dir = dirname($path);
+    if ($dir !== '' && $dir !== '.' && !is_dir($dir)) {
+        if (!mkdir($dir, 0777, true) && !is_dir($dir)) {
+            throw new \RuntimeException("Failed to create directory: {$dir}");
+        }
     }
 }
 
-function parseEncodeArgs(array $args): array
+function parseEncodingFlags(array $args, int $startIdx): array
 {
-    $positionals = [];
-    $options = Options::preserve();
-    $level = Encoder::DEFAULT_LEVEL;
+    $pos = [];
     $version = Header::VERSION_1;
-    $withSensors = false;
-    $count = count($args);
+    $level = Encoder::DEFAULT_LEVEL;
+    $opts = Options::preserve();
+    $recursive = false;
+    $overwrite = false;
 
-    for ($i = 0; $i < $count; $i++) {
-        $arg = $args[$i];
-
-        if ($arg === '--v2') {
+    for ($i = $startIdx; $i < count($args); $i++) {
+        $a = $args[$i];
+        if ($a === '--v2') {
             $version = Header::VERSION_2;
-        } elseif ($arg === '--version') {
-            $i++;
-            $version = (int) ($args[$i] ?? 0);
-        } elseif (str_starts_with($arg, '--version=')) {
-            $version = (int) substr($arg, 10);
-        } elseif ($arg === '--with-sensors') {
-            $withSensors = true;
-        } elseif ($arg === '--preserve') {
-            $options = Options::preserve();
-        } elseif ($arg === '--clean') {
-            $options = Options::clean();
-        } elseif ($arg === '--strip-extensions') {
-            $options = Options::stripExtensions();
-        } elseif ($arg === '--remove') {
+        } elseif ($a === '--preserve') {
+            $opts = Options::preserve();
+        } elseif ($a === '--clean') {
+            $opts = Options::cleanDefault();
+        } elseif ($a === '--minimal') {
+            $opts = Options::minimal();
+        } elseif ($a === '--strip-extensions') {
+            $opts = Options::stripExtensions();
+        } elseif ($a === '--with-sensors') {
+            $opts->includeSensors = true;
+            $opts->removeHeartRate = false;
+            $opts->removeCadence = false;
+            $opts->removePower = false;
+            $opts->removeTemperature = false;
+            $opts->removeSensors = false;
+        } elseif ($a === '--no-ele') {
+            $opts->includeEle = false;
+        } elseif ($a === '--no-time') {
+            $opts->includeTime = false;
+        } elseif ($a === '-r' || $a === '--recursive') {
+            $recursive = true;
+        } elseif ($a === '--overwrite') {
+            $overwrite = true;
+        } elseif ($a === '--remove') {
             $i++;
             if (!isset($args[$i])) {
-                throw new InvalidFormatException('Missing value for --remove.');
+                throw new \InvalidArgumentException('Missing value for --remove.');
             }
-            parseRemoveList($args[$i], $options);
-        } elseif (str_starts_with($arg, '--remove=')) {
-            parseRemoveList(substr($arg, 9), $options);
-        } elseif ($arg === '--level') {
+            $opts->applyRemoveList($args[$i]);
+        } elseif (str_starts_with($a, '--remove=')) {
+            $opts->applyRemoveList(substr($a, 9));
+        } elseif ($a === '--keep-sensors') {
             $i++;
-            if (!isset($args[$i]) || !ctype_digit($args[$i])) {
-                throw new InvalidFormatException('Compression level must be an integer between 0 and 9.');
+            if (!isset($args[$i])) {
+                throw new \InvalidArgumentException('Missing value for --keep-sensors.');
+            }
+            $opts->applyKeepSensors($args[$i]);
+        } elseif (str_starts_with($a, '--keep-sensors=')) {
+            $opts->applyKeepSensors(substr($a, 15));
+        } elseif ($a === '--version') {
+            $i++;
+            if (!isset($args[$i]) || !is_numeric($args[$i])) {
+                throw new \InvalidArgumentException('Format version must be 1 or 2.');
+            }
+            $version = (int) $args[$i];
+        } elseif (str_starts_with($a, '--version=')) {
+            $val = substr($a, 10);
+            if (!is_numeric($val)) {
+                throw new \InvalidArgumentException('Format version must be 1 or 2.');
+            }
+            $version = (int) $val;
+        } elseif ($a === '--level') {
+            $i++;
+            if (!isset($args[$i]) || !is_numeric($args[$i])) {
+                throw new \InvalidArgumentException('Compression level must be between 0 and 9.');
             }
             $level = (int) $args[$i];
-        } elseif (str_starts_with($arg, '--level=')) {
-            $val = substr($arg, 8);
-            if (!ctype_digit($val)) {
-                throw new InvalidFormatException('Compression level must be an integer between 0 and 9.');
+        } elseif (str_starts_with($a, '--level=')) {
+            $val = substr($a, 8);
+            if (!is_numeric($val)) {
+                throw new \InvalidArgumentException('Compression level must be between 0 and 9.');
             }
             $level = (int) $val;
-        } elseif (str_starts_with($arg, '--')) {
-            throw new InvalidFormatException(sprintf('Unknown option: %s', $arg));
+        } elseif (str_starts_with($a, '-')) {
+            throw new \InvalidArgumentException("Unknown option: {$a}");
         } else {
-            $positionals[] = $arg;
+            $pos[] = $a;
         }
     }
 
     if ($version !== Header::VERSION_1 && $version !== Header::VERSION_2) {
-        throw new InvalidFormatException('Format version must be 1 or 2.');
+        throw new \InvalidArgumentException('Format version must be 1 or 2.');
     }
 
-    if (count($positionals) < 1) {
-        throw new InvalidFormatException('Missing input GPX file path.');
-    }
-
-    $inputPath = $positionals[0];
-    $outputPath = $positionals[1] ?? defaultOutputPath($inputPath, 'gpxm');
-
-    return [$inputPath, $outputPath, $level, $options, $version, $withSensors];
+    return [$pos, $version, $level, $opts, $recursive, $overwrite];
 }
 
-if ($argc < 3) {
-    printUsage();
-    exit(1);
+function formatSummary(int $ok, int $skipped, int $failed, int $inBytes, int $outBytes): string
+{
+    $saving = $inBytes > 0 ? (1.0 - ($outBytes / $inBytes)) * 100.0 : 0.0;
+    return sprintf(
+        'Done: %d processed, %d skipped, %d failed | %d bytes -> %d bytes (%.1f%% saved)',
+        $ok,
+        $skipped,
+        $failed,
+        $inBytes,
+        $outBytes,
+        $saving
+    );
 }
-
-$command = $argv[1];
-$gpxm = new GPXM();
 
 try {
-    if ($command === 'encode' || $command === 'compress') {
-        [$inputPath, $outputPath, $level, $options, $version, $withSensors] = parseEncodeArgs(array_slice($argv, 2));
-        $header = $version === Header::VERSION_2
-            ? $gpxm->encodeV2File($inputPath, $outputPath, $level, $withSensors)
-            : $gpxm->encodeFile($inputPath, $outputPath, $level, $options);
+    if ($argc < 2) {
+        printUsage();
+        exit(1);
+    }
 
+    $cmd = $argv[1];
+    $client = new GPXM();
+
+    if ($cmd === 'version' || $cmd === '--version' || $cmd === '-V') {
+        $asJson = in_array('--json', array_slice($argv, 2), true);
+        $info = GPXM::versionInfo();
+        if ($asJson) {
+            echo json_encode($info, JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES) . "\n";
+        } else {
+            echo sprintf(
+                "%s %s (%s, %s)\nFormats: %s\n",
+                $info['name'],
+                $info['version'],
+                $info['implementation'],
+                $info['runtime'],
+                implode(', ', $info['formats'])
+            );
+        }
+        exit(0);
+    }
+
+    if ($argc < 3) {
+        printUsage();
+        exit(1);
+    }
+
+    if ($cmd === 'encode' || $cmd === 'compress') {
+        [$pos, $version, $level, $opts, $recursive, $overwrite] = parseEncodingFlags($argv, 2);
+        if ($pos === []) {
+            throw new \InvalidArgumentException('Missing input GPX file or directory.');
+        }
+        $input = $pos[0];
+
+        if (is_dir($input)) {
+            $outputRoot = $pos[1] ?? $input;
+            $files = collectFiles($input, 'gpx', $recursive);
+            $ok = 0;
+            $skipped = 0;
+            $failed = 0;
+            $inBytes = 0;
+            $outBytes = 0;
+            foreach ($files as $file) {
+                $target = mapBatchOutput($file, $input, $outputRoot, 'gpxm');
+                if (file_exists($target) && !$overwrite) {
+                    $skipped++;
+                    continue;
+                }
+                try {
+                    $data = file_get_contents($file);
+                    if ($data === false) {
+                        throw new \RuntimeException("Failed to read {$file}");
+                    }
+                    $encoded = $version === Header::VERSION_2
+                        ? $client->encodeV2($data, $level, $opts)
+                        : $client->encode($data, $level, $opts);
+                    ensureParentDir($target);
+                    file_put_contents($target, $encoded);
+                    $inBytes += strlen($data);
+                    $outBytes += strlen($encoded);
+                    $ok++;
+                } catch (\Throwable $e) {
+                    $failed++;
+                    fwrite(STDERR, "Failed: {$file} ({$e->getMessage()})\n");
+                }
+            }
+            echo formatSummary($ok, $skipped, $failed, $inBytes, $outBytes) . "\n";
+            exit($failed > 0 ? 1 : 0);
+        }
+
+        $output = $pos[1] ?? defaultOutputPath($input, 'gpxm');
+        if (file_exists($output) && !$overwrite && isset($pos[1])) {
+            echo "Skipped existing file: {$output}\n";
+            exit(0);
+        }
+        $data = file_get_contents($input);
+        if ($data === false) {
+            throw new \RuntimeException("Failed to read input file: {$input}");
+        }
+        $encoded = $version === Header::VERSION_2
+            ? $client->encodeV2($data, $level, $opts)
+            : $client->encode($data, $level, $opts);
+        ensureParentDir($output);
+        file_put_contents($output, $encoded);
+        $header = Header::fromBinary($encoded);
         $total = $header->compressedSize + Header::SIZE;
-        $ratio = $header->originalSize > 0 ? ($header->compressedSize / $header->originalSize) * 100 : 0.0;
+        $ratio = strlen($data) > 0 ? ($total / strlen($data)) * 100.0 : 0.0;
         echo sprintf(
             "Encoded v%d: %d bytes -> %d bytes (%.1f%%, flags: 0x%02X, crc32: %08X)\n",
             $header->version,
-            $header->originalSize,
+            strlen($data),
             $total,
             $ratio,
             $header->flags,
@@ -156,92 +321,302 @@ try {
         exit(0);
     }
 
-    if ($command === 'upgrade') {
-        $positionals = [];
-        $level = Encoder::DEFAULT_LEVEL;
-        $withSensors = false;
-        for ($i = 2; $i < $argc; $i++) {
-            if ($argv[$i] === '--with-sensors') {
-                $withSensors = true;
-            } elseif ($argv[$i] === '--level' && isset($argv[$i + 1]) && ctype_digit($argv[$i + 1])) {
-                $level = (int) $argv[++$i];
-            } else {
-                $positionals[] = $argv[$i];
+    if ($cmd === 'upgrade') {
+        [$pos, , $level, $opts, $recursive, $overwrite] = parseEncodingFlags($argv, 2);
+        if ($pos === []) {
+            throw new \InvalidArgumentException('Missing input GPXM file or directory.');
+        }
+        $input = $pos[0];
+
+        if (is_dir($input)) {
+            $outputRoot = $pos[1] ?? $input;
+            $files = collectFiles($input, 'gpxm', $recursive);
+            $ok = 0;
+            $skipped = 0;
+            $failed = 0;
+            $inBytes = 0;
+            $outBytes = 0;
+            foreach ($files as $file) {
+                $target = isset($pos[1])
+                    ? mapBatchOutput($file, $input, $outputRoot, 'gpxm')
+                    : defaultOutputPath($file, 'v2.gpxm');
+                if (file_exists($target) && !$overwrite) {
+                    $skipped++;
+                    continue;
+                }
+                try {
+                    $data = file_get_contents($file);
+                    if ($data === false) {
+                        throw new \RuntimeException("Failed to read {$file}");
+                    }
+                    $upgraded = $client->upgrade($data, $level, $opts);
+                    ensureParentDir($target);
+                    file_put_contents($target, $upgraded);
+                    $inBytes += strlen($data);
+                    $outBytes += strlen($upgraded);
+                    $ok++;
+                } catch (\Throwable $e) {
+                    $failed++;
+                    fwrite(STDERR, "Failed: {$file} ({$e->getMessage()})\n");
+                }
             }
+            echo formatSummary($ok, $skipped, $failed, $inBytes, $outBytes) . "\n";
+            exit($failed > 0 ? 1 : 0);
         }
-        if (count($positionals) < 1) {
-            throw new InvalidFormatException('Missing input GPXM file path.');
+
+        $output = $pos[1] ?? defaultOutputPath($input, 'v2.gpxm');
+        $data = file_get_contents($input);
+        if ($data === false) {
+            throw new \RuntimeException("Failed to read input file: {$input}");
         }
-        $inputPath = $positionals[0];
-        $outputPath = $positionals[1] ?? defaultOutputPath($inputPath, 'v2.gpxm');
-        $header = $gpxm->upgradeFile($inputPath, $outputPath, $level, $withSensors);
+        $upgraded = $client->upgrade($data, $level, $opts);
+        ensureParentDir($output);
+        file_put_contents($output, $upgraded);
+        $header = Header::fromBinary($upgraded);
         echo sprintf(
             "Upgraded to v%d: %d bytes -> %d bytes (flags: 0x%02X, crc32: %08X)\n",
             $header->version,
-            $header->originalSize,
-            $header->compressedSize + Header::SIZE,
+            strlen($data),
+            strlen($upgraded),
             $header->flags,
             $header->checksum
         );
         exit(0);
     }
 
-    if ($command === 'decode') {
-        if ($argc < 4) {
+    if ($cmd === 'decode') {
+        $recursive = false;
+        $overwrite = false;
+        $pos = [];
+        for ($i = 2; $i < $argc; $i++) {
+            if ($argv[$i] === '-r' || $argv[$i] === '--recursive') {
+                $recursive = true;
+            } elseif ($argv[$i] === '--overwrite') {
+                $overwrite = true;
+            } else {
+                $pos[] = $argv[$i];
+            }
+        }
+        if (count($pos) < 2) {
             printUsage();
             exit(1);
         }
-        $header = $gpxm->decodeFile($argv[2], $argv[3]);
-        echo sprintf("Decoded v%d -> %s (crc32: %08X)\n", $header->version, $argv[3], $header->checksum);
+        [$input, $output] = $pos;
+        if (is_dir($input)) {
+            $files = collectFiles($input, 'gpxm', $recursive);
+            $ok = 0;
+            $skipped = 0;
+            $failed = 0;
+            $inBytes = 0;
+            $outBytes = 0;
+            foreach ($files as $file) {
+                $target = mapBatchOutput($file, $input, $output, 'gpx');
+                if (file_exists($target) && !$overwrite) {
+                    $skipped++;
+                    continue;
+                }
+                try {
+                    $data = file_get_contents($file);
+                    $decoded = $client->decode($data);
+                    ensureParentDir($target);
+                    file_put_contents($target, $decoded);
+                    $inBytes += strlen($data);
+                    $outBytes += strlen($decoded);
+                    $ok++;
+                } catch (\Throwable $e) {
+                    $failed++;
+                    fwrite(STDERR, "Failed: {$file} ({$e->getMessage()})\n");
+                }
+            }
+            echo formatSummary($ok, $skipped, $failed, $inBytes, $outBytes) . "\n";
+            exit($failed > 0 ? 1 : 0);
+        }
+        $data = file_get_contents($input);
+        $header = Header::fromBinary($data);
+        $decoded = $client->decode($data);
+        ensureParentDir($output);
+        file_put_contents($output, $decoded);
+        echo sprintf("Decoded v%d -> %s (crc32: %08X)\n", $header->version, $output, $header->checksum);
         exit(0);
     }
 
-    if ($command === 'export') {
-        if ($argc < 4) {
+    if ($cmd === 'export') {
+        $recursive = false;
+        $overwrite = false;
+        $pos = [];
+        for ($i = 2; $i < $argc; $i++) {
+            if ($argv[$i] === '-r' || $argv[$i] === '--recursive') {
+                $recursive = true;
+            } elseif ($argv[$i] === '--overwrite') {
+                $overwrite = true;
+            } else {
+                $pos[] = $argv[$i];
+            }
+        }
+        if (count($pos) < 2) {
             printUsage();
             exit(1);
         }
-        $format = strtolower($argv[2]);
-        $inputPath = $argv[3];
-        $ext = $format === 'polyline' ? 'txt' : $format;
-        $outputPath = $argv[4] ?? defaultOutputPath($inputPath, $ext);
-        $gpxm->exportFile($format, $inputPath, $outputPath);
-        echo sprintf("Exported %s -> %s\n", $format, $outputPath);
+        $fmt = strtolower($pos[0]);
+        $input = $pos[1];
+        $ext = $fmt === 'polyline' ? 'txt' : $fmt;
+        if (!in_array($fmt, ['geojson', 'polyline', 'csv'], true)) {
+            throw new \InvalidArgumentException("Unsupported export format: {$fmt}");
+        }
+        if (is_dir($input)) {
+            $outputRoot = $pos[2] ?? $input;
+            $files = collectFiles($input, 'gpxm', $recursive);
+            $ok = 0;
+            $skipped = 0;
+            $failed = 0;
+            $inBytes = 0;
+            $outBytes = 0;
+            foreach ($files as $file) {
+                $target = mapBatchOutput($file, $input, $outputRoot, $ext);
+                if (file_exists($target) && !$overwrite) {
+                    $skipped++;
+                    continue;
+                }
+                try {
+                    $data = file_get_contents($file);
+                    $content = match ($fmt) {
+                        'geojson' => $client->toGeoJson($data),
+                        'polyline' => $client->toPolyline($data),
+                        'csv' => $client->toCsv($data),
+                    };
+                    ensureParentDir($target);
+                    file_put_contents($target, $content);
+                    $inBytes += strlen($data);
+                    $outBytes += strlen($content);
+                    $ok++;
+                } catch (\Throwable $e) {
+                    $failed++;
+                    fwrite(STDERR, "Failed: {$file} ({$e->getMessage()})\n");
+                }
+            }
+            echo formatSummary($ok, $skipped, $failed, $inBytes, $outBytes) . "\n";
+            exit($failed > 0 ? 1 : 0);
+        }
+        $output = $pos[2] ?? defaultOutputPath($input, $ext);
+        $data = file_get_contents($input);
+        $content = match ($fmt) {
+            'geojson' => $client->toGeoJson($data),
+            'polyline' => $client->toPolyline($data),
+            'csv' => $client->toCsv($data),
+        };
+        ensureParentDir($output);
+        file_put_contents($output, $content);
+        echo "Exported {$fmt} -> {$output}\n";
         exit(0);
     }
 
-    if ($command === 'verify') {
-        $header = $gpxm->verifyFile($argv[2]);
-        echo sprintf("OK (v%d, %d bytes, crc32: %08X)\n", $header->version, $header->compressedSize + Header::SIZE, $header->checksum);
+    if ($cmd === 'verify') {
+        $recursive = in_array('-r', $argv, true) || in_array('--recursive', $argv, true);
+        $input = $argv[2];
+        if (is_dir($input)) {
+            $files = collectFiles($input, 'gpxm', $recursive);
+            $ok = 0;
+            $failed = 0;
+            foreach ($files as $file) {
+                try {
+                    $data = file_get_contents($file);
+                    $client->verify($data);
+                    $ok++;
+                } catch (\Throwable $e) {
+                    $failed++;
+                    fwrite(STDERR, "FAILED: {$file} ({$e->getMessage()})\n");
+                }
+            }
+            echo "Verified: {$ok} ok, {$failed} failed\n";
+            exit($failed > 0 ? 1 : 0);
+        }
+        $data = file_get_contents($input);
+        $header = $client->verify($data);
+        echo sprintf(
+            "OK (v%d, %d bytes, crc32: %08X)\n",
+            $header->version,
+            $header->compressedSize + Header::SIZE,
+            $header->checksum
+        );
         exit(0);
     }
 
-    if ($command === 'info') {
+    if ($cmd === 'stats') {
         $asJson = in_array('--json', array_slice($argv, 3), true);
-        $header = $gpxm->inspectFile($argv[2]);
+        $data = file_get_contents($argv[2]);
+        if ($data === false) {
+            throw new \RuntimeException("Failed to read input file: {$argv[2]}");
+        }
+        $stats = $client->stats($data);
         if ($asJson) {
-            echo json_encode([
-                'version' => $header->version,
-                'flags' => sprintf('0x%02X', $header->flags),
-                'originalSize' => $header->originalSize,
-                'compressedSize' => $header->compressedSize,
-                'totalSize' => $header->compressedSize + Header::SIZE,
-                'crc32' => sprintf('%08X', $header->checksum),
-            ], JSON_PRETTY_PRINT) . "\n";
+            echo json_encode($stats, JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES) . "\n";
         } else {
-            echo sprintf("Version:         %d\n", $header->version);
-            echo sprintf("Flags:           0x%02X\n", $header->flags);
-            echo sprintf("Original Size:   %d bytes\n", $header->originalSize);
-            echo sprintf("Compressed Size: %d bytes\n", $header->compressedSize);
-            echo sprintf("Total Size:      %d bytes\n", $header->compressedSize + Header::SIZE);
-            echo sprintf("CRC-32:          %08X\n", $header->checksum);
+            echo sprintf("Version:   %d (flags: %s)\n", $stats['version'], $stats['flags']);
+            if ($stats['name'] !== '') {
+                echo "Name:      {$stats['name']}\n";
+            }
+            if ($stats['type'] !== '') {
+                echo "Type:      {$stats['type']}\n";
+            }
+            echo sprintf("Points:    %d\n", $stats['points']);
+            echo sprintf("Distance:  %.3f km\n", $stats['distanceKm']);
+            if ($stats['elevation'] !== null) {
+                echo sprintf(
+                    "Elevation: min %.1f m, max %.1f m, +%.1f m / -%.1f m\n",
+                    $stats['elevation']['min'],
+                    $stats['elevation']['max'],
+                    $stats['elevation']['gain'],
+                    $stats['elevation']['loss']
+                );
+            }
+            if ($stats['time'] !== null) {
+                echo sprintf(
+                    "Time:      %s -> %s (%d s)\n",
+                    $stats['time']['start'],
+                    $stats['time']['end'],
+                    $stats['time']['durationSeconds']
+                );
+            }
+            if ($stats['sensors'] !== []) {
+                echo 'Sensors:   ' . implode(', ', array_keys($stats['sensors'])) . "\n";
+            }
+            echo sprintf(
+                "Size:      %d bytes (CRC-32: %s)\n",
+                $stats['totalSize'],
+                $stats['crc32']
+            );
+        }
+        exit(0);
+    }
+
+    if ($cmd === 'info') {
+        $asJson = in_array('--json', array_slice($argv, 3), true);
+        $data = file_get_contents($argv[2]);
+        $header = $client->inspect($data);
+        $info = [
+            'version' => $header->version,
+            'flags' => sprintf('0x%02X', $header->flags),
+            'originalSize' => $header->originalSize,
+            'compressedSize' => $header->compressedSize,
+            'totalSize' => $header->compressedSize + Header::SIZE,
+            'crc32' => strtoupper(str_pad(dechex($header->checksum), 8, '0', STR_PAD_LEFT)),
+        ];
+        if ($asJson) {
+            echo json_encode($info, JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES) . "\n";
+        } else {
+            echo sprintf("Version:         %d\n", $info['version']);
+            echo sprintf("Flags:           %s\n", $info['flags']);
+            echo sprintf("Original Size:   %d bytes\n", $info['originalSize']);
+            echo sprintf("Compressed Size: %d bytes\n", $info['compressedSize']);
+            echo sprintf("Total Size:      %d bytes\n", $info['totalSize']);
+            echo sprintf("CRC-32:          %s\n", $info['crc32']);
         }
         exit(0);
     }
 
     printUsage();
     exit(1);
-} catch (GPXMException $e) {
+} catch (\Throwable $e) {
     fwrite(STDERR, 'Error: ' . $e->getMessage() . "\n");
     exit(1);
 }

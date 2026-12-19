@@ -2,136 +2,42 @@
 
 declare(strict_types=1);
 
-namespace GPXM;
-
-use DOMDocument;
-use DOMElement;
-use GPXM\Exceptions\InvalidFormatException;
+namespace Gpxm;
 
 final class DeltaCodec
 {
-    private const LAT_LON_SCALE = 10000000;
-    private const ELE_SCALE = 10;
-    private const TEMP_SCALE = 10;
+    private const COORD_SCALE = 10000000;
+    private const ELE_SCALE = 100;
 
-    private const TRACK_POINT_EXT_NAMESPACES = [
-        'http://www.garmin.com/xmlschemas/TrackPointExtension/v1',
-        'http://www.garmin.com/xmlschemas/TrackPointExtension/v2',
-    ];
-    private const GARMIN_POWER_NAMESPACE = 'http://www.garmin.com/xmlschemas/PowerExtension/v1';
-    private const CLUETRUST_NAMESPACE = 'http://www.cluetrust.com/XML/GPXDATA/1/0';
-
-    public function parseGpx(string $gpxXml): array
+    public static function encodeTrack(array $track, bool|Options $options = false): array
     {
-        $previousErrors = libxml_use_internal_errors(true);
-        $document = new DOMDocument();
+        $opts = $options instanceof Options
+            ? $options
+            : new Options(includeEle: true, includeTime: true, includeSensors: $options);
 
-        try {
-            $loaded = $document->loadXML($gpxXml, LIBXML_NONET);
-            if ($loaded === false || $document->documentElement === null) {
-                throw new InvalidFormatException('Failed to parse GPX XML.');
-            }
-        } finally {
-            libxml_clear_errors();
-            libxml_use_internal_errors($previousErrors);
-        }
+        $lats = $track['lat'] ?? [];
+        $lons = $track['lon'] ?? [];
+        $eles = $track['ele'] ?? [];
+        $times = $track['time'] ?? [];
+        $hrs = $track['hr'] ?? [];
+        $cads = $track['cad'] ?? [];
+        $powers = $track['power'] ?? [];
+        $atemps = $track['atemp'] ?? [];
 
-        $root = $document->documentElement;
-        if (($root->localName ?? '') !== 'gpx') {
-            throw new InvalidFormatException('Root XML element must be <gpx>.');
-        }
+        $count = count($lats);
+        $hasEle = $opts->includeEle && self::hasAnyValue($eles);
+        $hasTime = $opts->includeTime && self::hasAnyValue($times);
 
-        $creator = $root->getAttribute('creator');
-        $name = '';
-        $type = '';
+        $keepHr = $opts->includeSensors && !$opts->stripExtensions && !$opts->removeHeartRate;
+        $keepCad = $opts->includeSensors && !$opts->stripExtensions && !$opts->removeCadence;
+        $keepPower = $opts->includeSensors && !$opts->stripExtensions && !$opts->removePower;
+        $keepAtemp = $opts->includeSensors && !$opts->stripExtensions && !$opts->removeTemperature;
 
-        foreach ($document->getElementsByTagName('*') as $element) {
-            if (($element->localName ?? '') === 'trk') {
-                foreach ($element->childNodes as $child) {
-                    if (!$child instanceof DOMElement) {
-                        continue;
-                    }
-                    if ($name === '' && $child->localName === 'name') {
-                        $name = trim($child->textContent);
-                    } elseif ($type === '' && $child->localName === 'type') {
-                        $type = trim($child->textContent);
-                    }
-                }
-                break;
-            }
-        }
-
-        $points = [];
-        foreach ($document->getElementsByTagName('*') as $element) {
-            if (($element->localName ?? '') !== 'trkpt' && ($element->localName ?? '') !== 'rtept') {
-                continue;
-            }
-
-            if (!$element->hasAttribute('lat') || !$element->hasAttribute('lon')) {
-                continue;
-            }
-
-            $point = [
-                'lat' => (float) $element->getAttribute('lat'),
-                'lon' => (float) $element->getAttribute('lon'),
-                'ele' => null,
-                'time' => null,
-                'hr' => null,
-                'cad' => null,
-                'power' => null,
-                'atemp' => null,
-            ];
-
-            foreach ($element->childNodes as $child) {
-                if (!$child instanceof DOMElement) {
-                    continue;
-                }
-                if ($child->localName === 'ele') {
-                    $point['ele'] = (float) trim($child->textContent);
-                } elseif ($child->localName === 'time') {
-                    $ts = strtotime(trim($child->textContent));
-                    $point['time'] = $ts !== false ? $ts : null;
-                } elseif ($child->localName === 'extensions') {
-                    $this->extractSensors($child, $point);
-                }
-            }
-
-            $points[] = $point;
-        }
-
-        return [
-            'creator' => $creator,
-            'name' => $name,
-            'type' => $type,
-            'points' => $points,
-        ];
-    }
-
-    public function encodeTrack(array $track, bool $includeSensors = false): array
-    {
-        $points = $track['points'] ?? [];
-        $hasEle = false;
-        $hasTime = false;
-        $hasSensors = false;
-
-        foreach ($points as $point) {
-            if ($point['ele'] !== null) {
-                $hasEle = true;
-            }
-            if ($point['time'] !== null) {
-                $hasTime = true;
-            }
-            if (
-                $includeSensors && (
-                    $point['hr'] !== null
-                    || $point['cad'] !== null
-                    || $point['power'] !== null
-                    || $point['atemp'] !== null
-                )
-            ) {
-                $hasSensors = true;
-            }
-        }
+        $hasHr = $keepHr && self::hasAnyValue($hrs);
+        $hasCad = $keepCad && self::hasAnyValue($cads);
+        $hasPower = $keepPower && self::hasAnyValue($powers);
+        $hasAtemp = $keepAtemp && self::hasAnyValue($atemps);
+        $hasSensors = $hasHr || $hasCad || $hasPower || $hasAtemp;
 
         $flags = Header::FLAG_DELTA;
         if ($hasEle) {
@@ -144,293 +50,387 @@ final class DeltaCodec
             $flags |= Header::FLAG_SENSORS;
         }
 
-        $payload = Varint::encodeString((string) ($track['creator'] ?? ''));
-        $payload .= Varint::encodeString((string) ($track['name'] ?? ''));
-        $payload .= Varint::encodeString((string) ($track['type'] ?? ''));
-        $payload .= Varint::encodeUnsigned(count($points));
+        $buf = self::writeUvarint($count);
+        $buf .= self::writeString((string) ($track['creator'] ?? ''));
+        $buf .= self::writeString((string) ($track['name'] ?? ''));
+        $buf .= self::writeString((string) ($track['type'] ?? ''));
 
-        $lats = [];
-        $lons = [];
-        $eles = [];
-        $times = [];
-        $hrs = [];
-        $cads = [];
-        $powers = [];
-        $atemps = [];
-
-        foreach ($points as $point) {
-            $lats[] = (int) round(((float) $point['lat']) * self::LAT_LON_SCALE);
-            $lons[] = (int) round(((float) $point['lon']) * self::LAT_LON_SCALE);
-            $eles[] = $point['ele'] !== null ? (int) round(((float) $point['ele']) * self::ELE_SCALE) : null;
-            $times[] = $point['time'] !== null ? (int) $point['time'] : null;
-            $hrs[] = $point['hr'] !== null ? (int) $point['hr'] : null;
-            $cads[] = $point['cad'] !== null ? (int) $point['cad'] : null;
-            $powers[] = $point['power'] !== null ? (int) $point['power'] : null;
-            $atemps[] = $point['atemp'] !== null ? (int) round(((float) $point['atemp']) * self::TEMP_SCALE) : null;
-        }
-
-        $payload .= $this->encodeRequiredColumn($lats);
-        $payload .= $this->encodeRequiredColumn($lons);
+        $buf .= self::writeDeltaColumn($lats, self::COORD_SCALE);
+        $buf .= self::writeDeltaColumn($lons, self::COORD_SCALE);
 
         if ($hasEle) {
-            $payload .= $this->encodeOptionalColumn($eles);
+            $buf .= self::writeOptionalDeltaColumn($eles, $count, self::ELE_SCALE);
         }
-
         if ($hasTime) {
-            $payload .= $this->encodeOptionalColumn($times);
+            $buf .= self::writeOptionalDeltaColumn($times, $count, 1);
         }
-
         if ($hasSensors) {
-            $payload .= $this->encodeOptionalColumn($hrs);
-            $payload .= $this->encodeOptionalColumn($cads);
-            $payload .= $this->encodeOptionalColumn($powers);
-            $payload .= $this->encodeOptionalColumn($atemps);
+            $buf .= self::writeOptionalDeltaColumn($hasHr ? $hrs : [], $count, 1);
+            $buf .= self::writeOptionalDeltaColumn($hasCad ? $cads : [], $count, 1);
+            $buf .= self::writeOptionalDeltaColumn($hasPower ? $powers : [], $count, 1);
+            $buf .= self::writeOptionalDeltaColumn($hasAtemp ? $atemps : [], $count, 1);
         }
 
-        return [$payload, $flags];
+        return [$buf, $flags];
     }
 
-    public function decodeTrack(string $payload, int $flags): array
+    public static function decodeTrack(string $payload, int $flags): array
     {
-        if (($flags & Header::FLAG_DELTA) === 0) {
-            throw new InvalidFormatException('Missing delta flag in GPXM 2.0 header.');
-        }
-
         $offset = 0;
-        $creator = Varint::decodeString($payload, $offset);
-        $name = Varint::decodeString($payload, $offset);
-        $type = Varint::decodeString($payload, $offset);
-        $count = Varint::decodeUnsigned($payload, $offset);
+        $count = self::readUvarint($payload, $offset);
+        $creator = self::readString($payload, $offset);
+        $name = self::readString($payload, $offset);
+        $type = self::readString($payload, $offset);
 
-        $lats = $this->decodeRequiredColumn($payload, $offset, $count);
-        $lons = $this->decodeRequiredColumn($payload, $offset, $count);
+        $lats = self::readDeltaColumn($payload, $offset, $count, self::COORD_SCALE);
+        $lons = self::readDeltaColumn($payload, $offset, $count, self::COORD_SCALE);
 
-        $hasEle = ($flags & Header::FLAG_ELE) !== 0;
-        $hasTime = ($flags & Header::FLAG_TIME) !== 0;
-        $hasSensors = ($flags & Header::FLAG_SENSORS) !== 0;
+        $eles = ($flags & Header::FLAG_ELE) !== 0
+            ? self::readOptionalDeltaColumn($payload, $offset, $count, self::ELE_SCALE)
+            : array_fill(0, $count, null);
 
-        $eles = $hasEle ? $this->decodeOptionalColumn($payload, $offset, $count) : array_fill(0, $count, null);
-        $times = $hasTime ? $this->decodeOptionalColumn($payload, $offset, $count) : array_fill(0, $count, null);
-        $hrs = $hasSensors ? $this->decodeOptionalColumn($payload, $offset, $count) : array_fill(0, $count, null);
-        $cads = $hasSensors ? $this->decodeOptionalColumn($payload, $offset, $count) : array_fill(0, $count, null);
-        $powers = $hasSensors ? $this->decodeOptionalColumn($payload, $offset, $count) : array_fill(0, $count, null);
-        $atemps = $hasSensors ? $this->decodeOptionalColumn($payload, $offset, $count) : array_fill(0, $count, null);
+        $times = ($flags & Header::FLAG_TIME) !== 0
+            ? self::readOptionalDeltaColumn($payload, $offset, $count, 1)
+            : array_fill(0, $count, null);
 
-        if ($offset !== strlen($payload)) {
-            throw new InvalidFormatException('Trailing bytes found in GPXM 2.0 delta payload.');
-        }
-
-        $points = [];
-        for ($i = 0; $i < $count; $i++) {
-            $points[] = [
-                'lat' => $lats[$i] / self::LAT_LON_SCALE,
-                'lon' => $lons[$i] / self::LAT_LON_SCALE,
-                'ele' => $eles[$i] !== null ? $eles[$i] / self::ELE_SCALE : null,
-                'time' => $times[$i],
-                'hr' => $hrs[$i],
-                'cad' => $cads[$i],
-                'power' => $powers[$i],
-                'atemp' => $atemps[$i] !== null ? $atemps[$i] / self::TEMP_SCALE : null,
-            ];
+        if (($flags & Header::FLAG_SENSORS) !== 0) {
+            $hrs = self::readOptionalDeltaColumn($payload, $offset, $count, 1);
+            $cads = self::readOptionalDeltaColumn($payload, $offset, $count, 1);
+            $powers = self::readOptionalDeltaColumn($payload, $offset, $count, 1);
+            $atemps = self::readOptionalDeltaColumn($payload, $offset, $count, 1);
+        } else {
+            $hrs = array_fill(0, $count, null);
+            $cads = array_fill(0, $count, null);
+            $powers = array_fill(0, $count, null);
+            $atemps = array_fill(0, $count, null);
         }
 
         return [
             'creator' => $creator,
             'name' => $name,
             'type' => $type,
-            'points' => $points,
+            'lat' => $lats,
+            'lon' => $lons,
+            'ele' => $eles,
+            'time' => $times,
+            'hr' => $hrs,
+            'cad' => $cads,
+            'power' => $powers,
+            'atemp' => $atemps,
         ];
     }
 
-    public function buildGpxXml(array $track): string
+    public static function parseGpx(string $xml): array
     {
-        $creator = htmlspecialchars((string) ($track['creator'] !== '' ? $track['creator'] : 'GPXM 2.0'), ENT_XML1 | ENT_QUOTES, 'UTF-8');
-        $name = (string) ($track['name'] ?? '');
-        $type = (string) ($track['type'] ?? '');
-        $points = $track['points'] ?? [];
+        $dom = new \DOMDocument();
+        $prev = libxml_use_internal_errors(true);
+        $loaded = $dom->loadXML($xml, LIBXML_NONET | LIBXML_COMPACT);
+        libxml_clear_errors();
+        libxml_use_internal_errors($prev);
 
-        $hasTpx = false;
-        $hasPower = false;
-        foreach ($points as $point) {
-            if ($point['hr'] !== null || $point['cad'] !== null || $point['atemp'] !== null) {
-                $hasTpx = true;
+        if (!$loaded || !$dom->documentElement) {
+            throw new \RuntimeException('Invalid GPX XML payload.');
+        }
+
+        $root = $dom->documentElement;
+        $track = [
+            'creator' => $root->getAttribute('creator'),
+            'name' => '',
+            'type' => '',
+            'lat' => [],
+            'lon' => [],
+            'ele' => [],
+            'time' => [],
+            'hr' => [],
+            'cad' => [],
+            'power' => [],
+            'atemp' => [],
+        ];
+
+        $trks = $dom->getElementsByTagName('trk');
+        if ($trks->length > 0) {
+            $trk = $trks->item(0);
+            foreach ($trk->childNodes as $child) {
+                if ($child instanceof \DOMElement) {
+                    if ($child->localName === 'name' && $track['name'] === '') {
+                        $track['name'] = trim($child->textContent);
+                    } elseif ($child->localName === 'type' && $track['type'] === '') {
+                        $track['type'] = trim($child->textContent);
+                    }
+                }
             }
-            if ($point['power'] !== null) {
-                $hasPower = true;
+        }
+
+        $trkpts = $dom->getElementsByTagName('trkpt');
+        foreach ($trkpts as $pt) {
+            if (!$pt instanceof \DOMElement) {
+                continue;
             }
+            $lat = (float) $pt->getAttribute('lat');
+            $lon = (float) $pt->getAttribute('lon');
+            $ele = null;
+            $time = null;
+            $hr = null;
+            $cad = null;
+            $power = null;
+            $atemp = null;
+
+            foreach ($pt->childNodes as $child) {
+                if (!$child instanceof \DOMElement) {
+                    continue;
+                }
+                if ($child->localName === 'ele') {
+                    $ele = (float) trim($child->textContent);
+                } elseif ($child->localName === 'time') {
+                    $ts = strtotime(trim($child->textContent));
+                    if ($ts !== false) {
+                        $time = $ts;
+                    }
+                } elseif ($child->localName === 'extensions') {
+                    self::extractSensors($child, $hr, $cad, $power, $atemp);
+                }
+            }
+
+            $track['lat'][] = $lat;
+            $track['lon'][] = $lon;
+            $track['ele'][] = $ele;
+            $track['time'][] = $time;
+            $track['hr'][] = $hr;
+            $track['cad'][] = $cad;
+            $track['power'][] =$power;
+            $track['atemp'][] =$atemp;
         }
 
-        $xml = '<?xml version="1.0" encoding="UTF-8"?>' . "\n";
-        $xml .= '<gpx version="1.1" creator="' . $creator . '" xmlns="http://www.topografix.com/GPX/1/1"';
-        if ($hasTpx) {
-            $xml .= ' xmlns:gpxtpx="http://www.garmin.com/xmlschemas/TrackPointExtension/v1"';
-        }
-        if ($hasPower) {
-            $xml .= ' xmlns:pwr="http://www.garmin.com/xmlschemas/PowerExtension/v1"';
-        }
-        $xml .= ">\n  <trk>\n";
+        return $track;
+    }
 
+    public static function buildGpxXml(array $track): string
+    {
+        $creator = htmlspecialchars((string) ($track['creator'] ?? 'GPXM'), ENT_XML1 | ENT_QUOTES, 'UTF-8');
+        $name = htmlspecialchars((string) ($track['name'] ?? ''), ENT_XML1 | ENT_QUOTES, 'UTF-8');
+        $type = htmlspecialchars((string) ($track['type'] ?? ''), ENT_XML1 | ENT_QUOTES, 'UTF-8');
+
+        $out = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n";
+        $out .= "<gpx version=\"1.1\" creator=\"{$creator}\" xmlns=\"http://www.topografix.com/GPX/1/1\" xmlns:gpxtpx=\"http://www.garmin.com/xmlschemas/TrackPointExtension/v1\">\n";
+        $out .= "  <trk>\n";
         if ($name !== '') {
-            $xml .= '    <name>' . htmlspecialchars($name, ENT_XML1 | ENT_QUOTES, 'UTF-8') . "</name>\n";
+            $out .= "    <name>{$name}</name>\n";
         }
         if ($type !== '') {
-            $xml .= '    <type>' . htmlspecialchars($type, ENT_XML1 | ENT_QUOTES, 'UTF-8') . "</type>\n";
+            $out .= "    <type>{$type}</type>\n";
         }
+        $out .= "    <trkseg>\n";
 
-        $xml .= "    <trkseg>\n";
-        foreach ($points as $point) {
-            $lat = number_format((float) $point['lat'], 7, '.', '');
-            $lon = number_format((float) $point['lon'], 7, '.', '');
-            $xml .= '      <trkpt lat="' . $lat . '" lon="' . $lon . "\">\n";
+        $count = count($track['lat'] ?? []);
+        for ($i = 0; $i <$count; $i++) {$lat = number_format((float) $track['lat'][$i], 7, '.', '');
+            $lon = number_format((float)$track['lon'][$i], 7, '.', '');$ele = $track['ele'][$i] ?? null;
+            $time = $track['time'][$i] ?? null;
+            $hr = $track['hr'][$i] ?? null;
+            $cad = $track['cad'][$i] ?? null;
+            $power = $track['power'][$i] ?? null;
+            $atemp = $track['atemp'][$i] ?? null;
 
-            if ($point['ele'] !== null) {
-                $xml .= '        <ele>' . number_format((float) $point['ele'], 1, '.', '') . "</ele>\n";
-            }
-            if ($point['time'] !== null) {
-                $xml .= '        <time>' . gmdate('Y-m-d\TH:i:s\Z', (int) $point['time']) . "</time>\n";
-            }
-
-            $pointHasTpx = $point['hr'] !== null || $point['cad'] !== null || $point['atemp'] !== null;
-            if ($pointHasTpx || $point['power'] !== null) {
-                $xml .= "        <extensions>\n";
-                if ($pointHasTpx) {
-                    $xml .= "          <gpxtpx:TrackPointExtension>\n";
-                    if ($point['atemp'] !== null) {
-                        $xml .= '            <gpxtpx:atemp>' . number_format((float) $point['atemp'], 1, '.', '') . "</gpxtpx:atemp>\n";
-                    }
-                    if ($point['hr'] !== null) {
-                        $xml .= '            <gpxtpx:hr>' . (int) $point['hr'] . "</gpxtpx:hr>\n";
-                    }
-                    if ($point['cad'] !== null) {
-                        $xml .= '            <gpxtpx:cad>' . (int) $point['cad'] . "</gpxtpx:cad>\n";
-                    }
-                    $xml .= "          </gpxtpx:TrackPointExtension>\n";
-                }
-                if ($point['power'] !== null) {
-                    $xml .= '          <pwr:PowerInWatts>' . (int) $point['power'] . "</pwr:PowerInWatts>\n";
-                }
-                $xml .= "        </extensions>\n";
-            }
-
-            $xml .= "      </trkpt>\n";
-        }
-        $xml .= "    </trkseg>\n  </trk>\n</gpx>\n";
-
-        return $xml;
-    }
-
-    private function extractSensors(DOMElement $node, array &$point): void
-    {
-        foreach ($node->childNodes as $child) {
-            if (!$child instanceof DOMElement) {
+            $hasSensors = $hr !== null ||$cad !== null || $power !== null ||$atemp !== null;
+            if ($ele === null &&$time === null && !$hasSensors) {$out .= "      <trkpt lat=\"{$lat}\" lon=\"{$lon}\"/>\n";
                 continue;
             }
-            $ns = $child->namespaceURI ?? '';
-            $name = $child->localName ?? '';
-            $text = trim($child->textContent);
 
-            if (in_array($ns, self::TRACK_POINT_EXT_NAMESPACES, true)) {
-                if ($name === 'hr' && $text !== '') {
-                    $point['hr'] = (int) $text;
-                } elseif ($name === 'cad' && $text !== '') {
-                    $point['cad'] = (int) $text;
-                } elseif ($name === 'atemp' && $text !== '') {
-                    $point['atemp'] = (float) $text;
+            $out .= "      <trkpt lat=\"{$lat}\" lon=\"{$lon}\">\n";
+            if ($ele !== null) {
+                $out .= '        <ele>' . rtrim(rtrim(number_format((float) $ele, 2, '.', ''), '0'), '.') . "</ele>\n";
+            }
+            if ($time !== null) {
+                $out .= '        <time>' . gmdate('Y-m-d\TH:i:s\Z', (int) $time) . "</time>\n";
+            }
+            if ($hasSensors) {$out .= "        <extensions>\n";
+                if ($power !== null) {
+                    $out .= '          <power>' . ((int)$power) . "</power>\n";
                 }
-            } elseif ($ns === self::GARMIN_POWER_NAMESPACE && $name === 'PowerInWatts' && $text !== '') {
-                $point['power'] = (int) $text;
-            } elseif ($ns === self::CLUETRUST_NAMESPACE) {
-                if ($name === 'hr' && $text !== '') {
-                    $point['hr'] = (int) $text;
-                } elseif ($name === 'cadence' && $text !== '') {
-                    $point['cad'] = (int) $text;
-                } elseif ($name === 'temp' && $text !== '') {
-                    $point['atemp'] = (float) $text;
+                if ($hr !== null ||$cad !== null || $atemp !== null) {$out .= "          <gpxtpx:TrackPointExtension>\n";
+                    if ($hr !== null) {
+                        $out .= '            <gpxtpx:hr>' . ((int)$hr) . "</gpxtpx:hr>\n";
+                    }
+                    if ($cad !== null) {
+                        $out .= '            <gpxtpx:cad>' . ((int)$cad) . "</gpxtpx:cad>\n";
+                    }
+                    if ($atemp !== null) {
+                        $out .= '            <gpxtpx:atemp>' . ((int)$atemp) . "</gpxtpx:atemp>\n";
+                    }
+                    $out .= "          </gpxtpx:TrackPointExtension>\n";
                 }
-            } elseif ($name === 'power' && $text !== '') {
-                $point['power'] = (int) $text;
+                $out .= "        </extensions>\n";
             }
-
-            if ($child->hasChildNodes()) {
-                $this->extractSensors($child, $point);
-            }
-        }
-    }
-
-    private function encodeRequiredColumn(array $values): string
-    {
-        $out = '';
-        $prev = 0;
-        foreach ($values as $value) {
-            $out .= Varint::encodeSigned($value - $prev);
-            $prev = $value;
-        }
-        return $out;
-    }
-
-    private function decodeRequiredColumn(string $data, int &$offset, int $count): array
-    {
-        $values = [];
-        $prev = 0;
-        for ($i = 0; $i < $count; $i++) {
-            $current = $prev + Varint::decodeSigned($data, $offset);
-            $values[] = $current;
-            $prev = $current;
-        }
-        return $values;
-    }
-
-    private function encodeOptionalColumn(array $values): string
-    {
-        $out = '';
-        $bitmapLength = intdiv(count($values) + 7, 8);
-        $bitmap = array_fill(0, $bitmapLength, 0);
-
-        foreach ($values as $index => $value) {
-            if ($value !== null) {
-                $bitmap[intdiv($index, 8)] |= (1 << ($index % 8));
-            }
+            $out .= "      </trkpt>\n";
         }
 
-        foreach ($bitmap as $byte) {
-            $out .= chr($byte);
-        }
-
-        $prev = 0;
-        foreach ($values as $value) {
-            if ($value === null) {
-                continue;
-            }
-            $out .= Varint::encodeSigned($value - $prev);
-            $prev = $value;
-        }
+        $out .= "    </trkseg>\n";
+        $out .= "  </trk>\n";
+        $out .= "</gpx>\n";
 
         return $out;
     }
 
-    private function decodeOptionalColumn(string $data, int &$offset, int $count): array
-    {
-        $bitmapLength = intdiv($count + 7, 8);
-        if ($offset + $bitmapLength > strlen($data)) {
-            throw new InvalidFormatException('Unexpected end of column bitmap.');
-        }
-
-        $bitmap = substr($data, $offset, $bitmapLength);
-        $offset += $bitmapLength;
-
-        $values = [];
-        $prev = 0;
-        for ($i = 0; $i < $count; $i++) {
-            $present = (ord($bitmap[intdiv($i, 8)]) & (1 << ($i % 8))) !== 0;
-            if (!$present) {
-                $values[] = null;
+    private static function extractSensors(
+        \DOMElement $el,
+        ?int &$hr,
+        ?int &$cad,
+        ?int &$power,
+        ?int &$atemp
+    ): void {
+        foreach ($el->childNodes as$child) {
+            if (!$child instanceof \DOMElement) {
                 continue;
             }
-            $current = $prev + Varint::decodeSigned($data, $offset);
-            $values[] = $current;
-            $prev = $current;
+            $local = strtolower($child->localName);
+            $val = trim($child->textContent);
+            if ($local === 'hr' && is_numeric($val)) {
+                $hr = (int) round((float)$val);
+            } elseif (($local === 'cad' || $local === 'cadence') && is_numeric($val)) {
+                $cad = (int) round((float)$val);
+            } elseif (($local === 'power' || $local === 'powerinwatts') && is_numeric($val)) {
+                $power = (int) round((float)$val);
+            } elseif (($local === 'atemp' || $local === 'temp') && is_numeric($val)) {
+                $atemp = (int) round((float)$val);
+            } elseif ($child->hasChildNodes()) {
+                self::extractSensors($child, $hr,$cad, $power,$atemp);
+            }
+        }
+    }
+
+    private static function hasAnyValue(array $values): bool
+    {
+        foreach ($values as$v) {
+            if ($v !== null) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static function writeDeltaColumn(array $values, int$scale): string
+    {
+        $out = '';$prev = 0;
+        foreach ($values as$v) {
+            $scaled = (int) round(((float)$v) * $scale);$out .= self::writeSvarint($scaled -$prev);
+            $prev =$scaled;
+        }
+        return $out;
+    }
+
+    private static function readDeltaColumn(string $data, int &$offset, int $count, int$scale): array
+    {
+        $out = [];$prev = 0;
+        for ($i = 0; $i < $count; $i++) {
+            $val =$prev + self::readSvarint($data,$offset);
+            $prev =$val;
+            $out[] = $scale === 1 ?$val : ($val / $scale);
+        }
+        return $out;
+    }
+
+    private static function writeOptionalDeltaColumn(array $values, int $count, int$scale): string
+    {
+        $bitmapLen = (int) ceil($count / 8);
+        $bitmap = str_repeat("\x00", $bitmapLen);
+        $deltas = '';$prev = 0;
+
+        for ($i = 0; $i <$count; $i++) {$v = $values[$i] ?? null;
+            if ($v === null) {
+                continue;
+            }
+            $byteIdx = intdiv($i, 8);
+            $bitIdx =$i % 8;
+            $bitmap[$byteIdx] = chr(ord($bitmap[$byteIdx]) | (1 <<$bitIdx));
+            $scaled = (int) round(((float)$v) * $scale);$deltas .= self::writeSvarint($scaled -$prev);
+            $prev =$scaled;
         }
 
-        return $values;
+        return $bitmap .$deltas;
+    }
+
+    private static function readOptionalDeltaColumn(string $data, int &$offset, int $count, int$scale): array
+    {
+        $bitmapLen = (int) ceil($count / 8);
+        if ($offset + $bitmapLen > strlen($data)) {
+            throw new \RuntimeException('Unexpected end of payload reading presence bitmap.');
+        }
+        $bitmap = substr($data, $offset,$bitmapLen);
+        $offset +=$bitmapLen;
+
+        $out = [];$prev = 0;
+        for ($i = 0; $i <$count; $i++) {$byte = ord($bitmap[intdiv($i, 8)]);
+            if (($byte & (1 << ($i % 8))) === 0) {$out[] = null;
+                continue;
+            }
+            $val =$prev + self::readSvarint($data,$offset);
+            $prev =$val;
+            $out[] = $scale === 1 ?$val : ($val / $scale);
+        }
+        return $out;
+    }
+
+    private static function writeString(string $str): string
+    {
+        return self::writeUvarint(strlen($str)) .$str;
+    }
+
+    private static function readString(string $data, int &$offset): string
+    {
+        $len = self::readUvarint($data,$offset);
+        if ($offset + $len > strlen($data)) {
+            throw new \RuntimeException('Unexpected end of payload reading string.');
+        }
+        $str = substr($data, $offset,$len);
+        $offset +=$len;
+        return $str;
+    }
+
+    private static function writeUvarint(int $value): string
+    {
+        if ($value < 0) {
+            throw new \InvalidArgumentException('Unsigned varint cannot be negative.');
+        }$out = '';
+        while ($value >= 0x80) {$out .= chr(($value & 0x7F) | 0x80);$value >>= 7;
+        }
+        $out .= chr($value);
+        return $out;
+    }
+
+    private static function readUvarint(string $data, int &$offset): int
+    {
+        $len = strlen($data);$result = 0;
+        $shift = 0;
+        while (true) {
+            if ($offset >=$len || $shift >= 64) {
+                throw new \RuntimeException('Malformed varint in GPXM payload.');
+            }$byte = ord($data[$offset]);
+            $offset++;$result |= ($byte & 0x7F) <<$shift;
+            if (($byte & 0x80) === 0) {
+                return $result;
+            }
+            $shift += 7;
+        }
+    }
+
+    private static function writeSvarint(int $value): string
+    {
+        $zigzag = ($value << 1) ^ ($value >> 63);$out = '';
+        for ($i = 0; $i < 10; $i++) {
+            $byte =$zigzag & 0x7F;
+            $next = ($zigzag >> 7) & 0x01FFFFFFFFFFFFFF;
+            if ($next === 0) {
+                $out .= chr($byte);
+                return $out;
+            }
+            $out .= chr($byte | 0x80);
+            $zigzag =$next;
+        }
+        return $out;
+    }
+
+    private static function readSvarint(string $data, int &$offset): int
+    {
+        $u = self::readUvarint($data,$offset);
+        return (($u >> 1) & 0x7FFFFFFFFFFFFFFF) ^ -($u & 1);
     }
 }

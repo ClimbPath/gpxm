@@ -2,16 +2,16 @@
 
 **Current Version:** `2.0.0`  
 **Specifications:** GPXM 1.0 (`specification/GPXM-1_0.md`), GPXM 2.0 (`specification/GPXM-2_0.md`)  
-**Release Date:** 2026-12-18  
+**Release Date:** 2026-12-19  
 **Maintainers:** Vosoone & ClimbPath
 
 ---
 
 ## Changelog
 
-### [2.0.0] – 2026-12-18
+### [2.0.0] – 2026-12-19
 
-Major release introducing the **GPXM 2.0** columnar delta-encoded binary format, full backward compatibility with **GPXM 1.0**, seamless `1.0 → 2.0` upgrading, integrity verification, and direct map/data exports across PHP, JavaScript, Python, and Dart.
+Major release introducing the **GPXM 2.0** columnar delta-encoded binary format, full backward compatibility with **GPXM 1.0**, seamless `1.0 → 2.0` upgrading, granular column/sensor filtering, track statistics, batch CLI processing, integrity verification, and direct map/data exports across PHP, JavaScript, Python, Dart, Go, and Rust.
 
 #### Format & Specification
 - Added **GPXM 2.0 (`0x02`)** specification in `specification/GPXM-2_0.md` while keeping `specification/GPXM-1_0.md` intact.
@@ -21,24 +21,31 @@ Major release introducing the **GPXM 2.0** columnar delta-encoded binary format,
   - `0x04` (`FLAG_TIME`): Timestamp column (`time`)
   - `0x08` (`FLAG_SENSORS`): Sensor columns (`hr`, `cad`, `power`, `atemp`)
   - `0xF0`: Reserved (must be `0`)
-- Implemented Structure-of-Arrays (SoA) columnar delta encoding with fixed-point scaling (`lat`/`lon` × `1e7`, `ele`/`atemp` × `1e1`, `time`/`hr`/`cad`/`power` × `1`), ZigZag encoding, unsigned LEB128 varints, and LSB-first presence bitmaps for optional columns before raw DEFLATE compression.
+- Implemented Structure-of-Arrays (SoA) columnar delta encoding with fixed-point scaling, ZigZag encoding, unsigned LEB128 varints, and LSB-first presence bitmaps for optional columns before raw DEFLATE compression.
 - Added strict decoder validation for GPXM 2.0: `FLAG_DELTA` enforcement, UTF-8 validation, `<gpx>` root checks, bounds-checked 64-bit varints and bitmaps, and rejection of trailing bytes.
+- Standardized optional column flag-clearing rules for granular v2.0 filtering.
 
-#### New Features Across All Implementations
+#### New Features Across Implementations
 - **Backward Compatibility:** Decoders automatically detect and decode both `0x01` (exact XML restoration) and `0x02` (reconstructed GPX 1.1 XML).
-- **Upgrading (`upgrade`):** Convert existing GPXM 1.0 containers directly to GPXM 2.0 (with optional sensor inclusion).
+- **Upgrading (`upgrade`):** Convert existing GPXM 1.0 containers directly to GPXM 2.0 with optional column and sensor filtering.
+- **Granular v2.0 Filtering:** Added `minimal` (`--minimal`), `no-ele` (`--no-ele`), `no-time` (`--no-time`), `with-sensors` (`--with-sensors`), `keep-sensors` (`--keep-sensors <list>`), and `remove` (`--remove <list>`).
+- **Track Statistics (`stats`):** Added header metadata, point count, Haversine distance (`km`), bounding box, elevation (`min`, `max`, `gain`, `loss`), time (`start`, `end`, `durationSeconds`), and per-sensor stats (`min`, `max`, `avg`) with optional `--json` output.
+- **Version Reporting (`version` / `--version` / `-V`):** Added package version, implementation name, runtime/platform details, and supported format versions with optional `--json` output.
+- **Batch CLI Processing:** Added directory input support with `-r` / `--recursive` and `--overwrite` for `encode`, `compress`, `upgrade`, `decode`, `export`, and `verify`, printing processed/skipped/failed counts and byte-savings summaries.
 - **Integrity Verification (`verify`):** Validate header, bounds, payload size, and CRC-32 checksum without writing decoded output.
 - **Direct Exports:** Zero-dependency conversion to **GeoJSON** (`LineString`), **Encoded Polyline**, and **CSV**.
-- **Structured Inspection:** Added `--json` output to the CLI `info` command (PHP and Python).
+- **Structured Inspection:** Added `--json` output to the CLI `info` command.
 
 #### Reference Implementations
 - **PHP (`gpxm-php/`):** Added `Varint.php`, `DeltaCodec.php`, and `Exporter.php`; updated `Header`, `Encoder`, `Decoder`, `GPXM`, and CLI (`--v2`, `--version`, `--with-sensors`, `upgrade`, `verify`, `export`, `info --json`).
 - **JavaScript (`gpxm-js/`):** Added `varint.js` (using `BigInt`), `delta-codec.js`, and `exporter.js`; updated `header.js`, `encoder.js`, `decoder.js`, `gpxm.js`, and `index.js`. Added self-hosted ES Module import documentation.
 - **Python (`gpxm-py/`):** Added `varint.py`, `delta_codec.py`, and `exporter.py`; updated `header.py`, `encoder.py`, `decoder.py`, `gpxm.py`, `__init__.py`, and CLI.
-- **Dart (`gpxm-dart/`):** Added `varint.dart`, `delta_codec.dart` (with built-in XML parser), and `exporter.dart`; updated `header.dart`, `encoder.dart`, `decoder.dart`, `gpxm_client.dart`, `gpxm.dart`, and bumped `pubspec.yaml` to `2.0.0`.
+- **Dart (`gpxm-dart/`):** Updated `options.dart`, `delta_codec.dart`, `encoder.dart`, and `gpxm_client.dart` with granular v2.0 filtering, `stats()` / `statsFile()`, and `Gpxm.versionInfo()`; bumped `pubspec.yaml` to `2.0.0`.
+- **Go (`gpxm-go/`):** Zero-dependency standard library implementation (`compress/flate`, `hash/crc32`, `encoding/xml`, `encoding/json`) with `Options`, `Stats` / `StatsFile`, `GetVersionInfo`, and standalone CLI supporting batch mode and all v2.0 filtering flags.
+- **Rust (`gpxm-rust/`):** Minimal-dependency implementation (`miniz_oxide`) with dedicated namespace-aware `xml.rs` parser/serializer, `options.rs`, `delta.rs`, `encoder.rs`, `decoder.rs`, `exporter.rs`, `lib.rs`, and standalone CLI binary supporting batch mode, `stats`, `version`, and all v2.0 filtering flags.
 
 #### Documentation & Benchmarks
-- Updated root `README.md`, `CONTRIBUTING.md`, and all four language READMEs for GPXM 1.0 + 2.0.
+- Updated root `README.md`, `CONTRIBUTING.md`, `specification/GPXM-1_0.md`, `specification/GPXM-2_0.md`, and per-language READMEs.
 - Verified real-world compression on a Garmin cycling export with default settings (102 km / 4:45 h):
   - Original `.gpx`: `6.19 MB`
   - GPXM 1.0 (`preserve`): `512 KB` (`-91.7%`)

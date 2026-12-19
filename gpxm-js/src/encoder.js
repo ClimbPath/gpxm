@@ -2,87 +2,92 @@ import { crc32 } from './checksum.js';
 import { Cleaner } from './cleaner.js';
 import { DeltaCodec } from './delta-codec.js';
 import { CompressionError, InvalidFormatError } from './exceptions.js';
-import { HEADER_FLAGS, HEADER_SIZE, HEADER_VERSION_1, HEADER_VERSION_2, Header, MAX_UINT32 } from './header.js';
+import {
+  HEADER_FLAGS,
+  HEADER_VERSION_1,
+  HEADER_VERSION_2,
+  Header,
+  MAX_UINT32,
+} from './header.js';
+import { Options } from './options.js';
 
 const textEncoder = new TextEncoder();
-const textDecoder = new TextDecoder('utf-8', { fatal: true });
-
-async function deflateRaw(input) {
-  if (typeof CompressionStream === 'undefined') {
-    throw new CompressionError('CompressionStream is not supported in this runtime.');
-  }
-
-  try {
-    const stream = new Blob([input]).stream().pipeThrough(new CompressionStream('deflate-raw'));
-    const buffer = await new Response(stream).arrayBuffer();
-    return new Uint8Array(buffer);
-  } catch (error) {
-    throw new CompressionError('Failed to deflate payload data.', error);
-  }
-}
+const textDecoder = new TextDecoder();
 
 export class Encoder {
+  static DEFAULT_LEVEL = 6;
+
   constructor(cleaner = new Cleaner(), deltaCodec = new DeltaCodec()) {
     this.cleaner = cleaner;
     this.deltaCodec = deltaCodec;
   }
 
-  async encode(gpxData, options = null) {
-    let rawBytes;
-    if (typeof gpxData === 'string') {
-      rawBytes = textEncoder.encode(gpxData);
-    } else if (gpxData instanceof Uint8Array) {
-      rawBytes = gpxData;
-    } else {
-      throw new InvalidFormatError('Input must be a string or Uint8Array.');
-    }
-
-    let payloadInput = rawBytes;
-    if (options && options.shouldClean()) {
-      const xmlText = typeof gpxData === 'string' ? gpxData : textDecoder.decode(rawBytes);
-      const cleaned = this.cleaner.clean(xmlText, options);
-      payloadInput = textEncoder.encode(cleaned);
-    }
-
-    return this.compressAndPack(payloadInput, HEADER_VERSION_1, HEADER_FLAGS);
+  async encode(gpxData, level = Encoder.DEFAULT_LEVEL, options = null) {
+    this.assertValidLevel(level);
+    const opts = options ?? Options.preserve();
+    const rawBytes = this.toBytes(gpxData);
+    const payload = opts.shouldClean()
+      ? textEncoder.encode(this.cleaner.clean(textDecoder.decode(rawBytes), opts))
+      : rawBytes;
+    return this.compressAndPack(payload, level, HEADER_VERSION_1, HEADER_FLAGS);
   }
 
-  async encodeV2(gpxData, includeSensors = false) {
-    let xmlText;
-    if (typeof gpxData === 'string') {
-      xmlText = gpxData;
-    } else if (gpxData instanceof Uint8Array) {
-      xmlText = textDecoder.decode(gpxData);
-    } else {
-      throw new InvalidFormatError('Input must be a string or Uint8Array.');
-    }
+  async encodeV2(gpxData, level = Encoder.DEFAULT_LEVEL, options = false) {
+    this.assertValidLevel(level);
+    const opts =
+      options instanceof Options
+        ? options
+        : new Options({ includeEle: true, includeTime: true, includeSensors: Boolean(options) });
 
-    const track = this.deltaCodec.parseGpx(xmlText);
-    const { payload, flags } = this.deltaCodec.encodeTrack(track, includeSensors);
-
-    return this.compressAndPack(payload, HEADER_VERSION_2, flags);
+    const rawBytes = this.toBytes(gpxData);
+    const xml = textDecoder.decode(rawBytes);
+    const track = this.deltaCodec.parseGpx(xml);
+    const [payload, flags] = this.deltaCodec.encodeTrack(track, opts);
+    return this.compressAndPack(payload, level, HEADER_VERSION_2, flags);
   }
 
-  async compressAndPack(payloadInput, version, flags) {
-    const originalSize = payloadInput.byteLength;
-    if (originalSize > MAX_UINT32) {
+  async compressAndPack(payload, level, version, flags) {
+    if (payload.length > MAX_UINT32) {
       throw new InvalidFormatError('Input data exceeds maximum supported size.');
     }
-
-    const compressed = await deflateRaw(payloadInput);
-    const compressedSize = compressed.byteLength;
-    if (compressedSize > MAX_UINT32) {
+    const compressed = await this.deflateRaw(payload, level);
+    if (compressed.length > MAX_UINT32) {
       throw new InvalidFormatError('Compressed payload exceeds maximum supported size.');
     }
-
-    const checksum = crc32(payloadInput);
-    const header = new Header(originalSize, compressedSize, checksum, version, flags);
+    const checksum = crc32(payload);
+    const header = new Header(payload.length, compressed.length, checksum, version, flags);
     const headerBytes = header.toBinary();
+    const out = new Uint8Array(headerBytes.length + compressed.length);
+    out.set(headerBytes, 0);
+    out.set(compressed, headerBytes.length);
+    return out;
+  }
 
-    const result = new Uint8Array(HEADER_SIZE + compressedSize);
-    result.set(headerBytes, 0);
-    result.set(compressed, HEADER_SIZE);
+  async deflateRaw(inputBytes, level) {
+    try {
+      if (typeof globalThis.CompressionStream === 'function') {
+        const stream = new Blob([inputBytes])
+          .stream()
+          .pipeThrough(new globalThis.CompressionStream('deflate-raw'));
+        const buf = await new Response(stream).arrayBuffer();
+        return new Uint8Array(buf);
+      }
+      const { deflateRawSync } = await import('node:zlib');
+      return new Uint8Array(deflateRawSync(inputBytes, { level }));
+    } catch {
+      throw new CompressionError('Failed to deflate GPXM payload.');
+    }
+  }
 
-    return result;
+  toBytes(input) {
+    if (input instanceof Uint8Array) return input;
+    if (typeof input === 'string') return textEncoder.encode(input);
+    return new Uint8Array(input);
+  }
+
+  assertValidLevel(level) {
+    if (!Number.isInteger(level) || level < 0 || level > 9) {
+      throw new InvalidFormatError('Compression level must be between 0 and 9.');
+    }
   }
 }

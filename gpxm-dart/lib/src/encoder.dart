@@ -2,120 +2,154 @@ import 'dart:convert';
 import 'dart:io';
 import 'dart:typed_data';
 
-import 'cleaner.dart';
 import 'checksum.dart';
+import 'cleaner.dart';
 import 'delta_codec.dart';
 import 'exceptions.dart';
 import 'header.dart';
 import 'options.dart';
 
-class GpxmEncoder {
+final class GpxmEncoder {
   static const int defaultLevel = 6;
 
   final Cleaner _cleaner;
   final GpxmDeltaCodec _deltaCodec;
 
-  GpxmEncoder({Cleaner? cleaner, GpxmDeltaCodec? deltaCodec})
-      : _cleaner = cleaner ?? Cleaner(),
-        _deltaCodec = deltaCodec ?? GpxmDeltaCodec();
+  GpxmEncoder({
+    Cleaner cleaner = const Cleaner(),
+    GpxmDeltaCodec? deltaCodec,
+  })  : _cleaner = cleaner,
+        _deltaCodec = deltaCodec ?? _DefaultDeltaCodec();
 
   Uint8List encode(
-    Uint8List gpxBytes, {
+    Uint8List gpxData, {
     int level = defaultLevel,
     GpxmOptions? options,
   }) {
     _assertValidLevel(level);
-
-    Uint8List payloadInput = gpxBytes;
-    if (options != null && options.shouldClean) {
-      String xmlText;
+    final opts = options ?? GpxmOptions.preserve();
+    Uint8List payload = gpxData;
+    if (opts.shouldClean) {
+      String xml;
       try {
-        xmlText = utf8.decode(gpxBytes);
+        xml = utf8.decode(gpxData);
       } on FormatException {
-        throw InvalidFormatException('Input GPX is not valid UTF-8.');
+        throw const InvalidFormatException('Input GPX data must be valid UTF-8.');
       }
-      final cleaned = _cleaner.clean(xmlText, options);
-      payloadInput = Uint8List.fromList(utf8.encode(cleaned));
+      final cleaned = _cleaner.clean(xml, opts);
+      payload = Uint8List.fromList(utf8.encode(cleaned));
     }
-
     return _compressAndPack(
-      payloadInput,
+      payload,
       level,
       GpxmHeader.version1,
       GpxmHeader.defaultFlags,
     );
   }
 
+  Uint8List encodeText(
+    String gpxText, {
+    int level = defaultLevel,
+    GpxmOptions? options,
+  }) {
+    return encode(
+      Uint8List.fromList(utf8.encode(gpxText)),
+      level: level,
+      options: options,
+    );
+  }
+
   Uint8List encodeV2(
-    Uint8List gpxBytes, {
+    Uint8List gpxData, {
     int level = defaultLevel,
     bool includeSensors = false,
+    GpxmOptions? options,
+  }) {
+    String xml;
+    try {
+      xml = utf8.decode(gpxData);
+    } on FormatException {
+      throw const InvalidFormatException('Input GPX data must be valid UTF-8.');
+    }
+    return encodeTextV2(
+      xml,
+      level: level,
+      includeSensors: includeSensors,
+      options: options,
+    );
+  }
+
+  Uint8List encodeTextV2(
+    String gpxText, {
+    int level = defaultLevel,
+    bool includeSensors = false,
+    GpxmOptions? options,
   }) {
     _assertValidLevel(level);
-
-    String xmlText;
-    try {
-      xmlText = utf8.decode(gpxBytes);
-    } on FormatException {
-      throw InvalidFormatException('Input GPX is not valid UTF-8.');
-    }
-
-    final track = _deltaCodec.parseGpx(xmlText);
-    final delta = _deltaCodec.encodeTrack(track, includeSensors: includeSensors);
-
+    final track = _deltaCodec.parseGpx(gpxText);
+    final encoded = _deltaCodec.encodeTrack(
+      track,
+      includeSensors: includeSensors,
+      options: options,
+    );
     return _compressAndPack(
-      delta.bytes,
+      encoded.bytes,
       level,
       GpxmHeader.version2,
-      delta.flags,
+      encoded.flags,
     );
   }
 
   Uint8List _compressAndPack(
-    Uint8List payloadInput,
+    Uint8List payload,
     int level,
     int version,
     int flags,
   ) {
-    final originalSize = payloadInput.length;
-    if (originalSize > GpxmHeader.maxUint32) {
-      throw InvalidFormatException('Input data exceeds maximum supported size.');
+    if (payload.length > 0xFFFFFFFF) {
+      throw const InvalidFormatException(
+        'Input data exceeds maximum supported size.',
+      );
     }
 
-    final Uint8List compressed;
+    Uint8List compressed;
     try {
-      final encoder = ZLibEncoder(raw: true, level: level);
-      compressed = Uint8List.fromList(encoder.convert(payloadInput));
-    } catch (error) {
-      throw CompressionException('Failed to deflate payload data: $error');
+      final encoder = ZLibEncoder(level: level, raw: true);
+      compressed = Uint8List.fromList(encoder.convert(payload));
+    } catch (e) {
+      throw CompressionException('Failed to deflate GPXM payload: $e');
     }
 
-    final compressedSize = compressed.length;
-    if (compressedSize > GpxmHeader.maxUint32) {
-      throw InvalidFormatException(
+    if (compressed.length > 0xFFFFFFFF) {
+      throw const InvalidFormatException(
         'Compressed payload exceeds maximum supported size.',
       );
     }
 
-    final checksum = crc32(payloadInput);
     final header = GpxmHeader(
-      originalSize: originalSize,
-      compressedSize: compressedSize,
-      checksum: checksum,
       version: version,
       flags: flags,
+      originalSize: payload.length,
+      compressedSize: compressed.length,
+      checksum: crc32(payload),
     );
 
-    final out = Uint8List(GpxmHeader.size + compressedSize);
-    out.setRange(0, GpxmHeader.size, header.toBinary());
-    out.setRange(GpxmHeader.size, out.length, compressed);
+    final headerBytes = header.toBinary();
+    final out = Uint8List(headerBytes.length + compressed.length);
+    out.setRange(0, headerBytes.length, headerBytes);
+    out.setRange(headerBytes.length, out.length, compressed);
     return out;
   }
 
   void _assertValidLevel(int level) {
     if (level < 0 || level > 9) {
-      throw InvalidFormatException('Compression level must be between 0 and 9.');
+      throw const InvalidFormatException(
+        'Compression level must be between 0 and 9.',
+      );
     }
   }
+}
 
+class _DefaultDeltaCodec extends GpxmDeltaCodec {
+  _DefaultDeltaCodec();
 }

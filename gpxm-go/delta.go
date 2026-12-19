@@ -12,12 +12,11 @@ import (
 )
 
 const (
-	latLonScale = 10000000.0
-	eleScale    = 10.0
-	tempScale   = 10.0
+	coordScale = 10000000
+	eleScale   = 100
 )
 
-type Point struct {
+type TrackPoint struct {
 	Lat   float64
 	Lon   float64
 	Ele   *float64
@@ -25,198 +24,223 @@ type Point struct {
 	HR    *int64
 	Cad   *int64
 	Power *int64
-	ATemp *float64
+	ATemp *int64
 }
 
 type Track struct {
 	Creator string
 	Name    string
 	Type    string
-	Points  []Point
+	Points  []TrackPoint
 }
 
-type DeltaCodec struct{}
+func deltaWriteUvarint(buf *bytes.Buffer, value uint64) {
+	for value >= 0x80 {
+		buf.WriteByte(byte(value&0x7f) | 0x80)
+		value >>= 7
+	}
+	buf.WriteByte(byte(value))
+}
 
-func (d DeltaCodec) ParseGPX(gpxData []byte) (Track, error) {
-	decoder := xml.NewDecoder(bytes.NewReader(gpxData))
-	var track Track
-	rootSeen := false
-	inTrk := false
-	inExtensions := false
-	var currentPoint *Point
-	var stack []xml.Name
-	var textBuf strings.Builder
-
+func deltaReadUvarint(data []byte, offset *int) (uint64, error) {
+	var result uint64
+	var shift uint
 	for {
-		tok, err := decoder.Token()
-		if err == io.EOF {
-			break
+		if *offset >= len(data) || shift >= 64 {
+			return 0, fmt.Errorf("%w: malformed varint in GPXM payload", ErrInvalidFormat)
 		}
+		b := data[*offset]
+		*offset++
+		result |= uint64(b&0x7f) << shift
+		if b&0x80 == 0 {
+			return result, nil
+		}
+		shift += 7
+	}
+}
+
+func deltaWriteSvarint(buf *bytes.Buffer, value int64) {
+	zigzag := uint64((value << 1) ^ (value >> 63))
+	deltaWriteUvarint(buf, zigzag)
+}
+
+func deltaReadSvarint(data []byte, offset *int) (int64, error) {
+	u, err := deltaReadUvarint(data, offset)
+	if err != nil {
+		return 0, err
+	}
+	return int64((u >> 1) ^ uint64(-int64(u&1))), nil
+}
+
+func deltaWriteString(buf *bytes.Buffer, s string) {
+	deltaWriteUvarint(buf, uint64(len(s)))
+	buf.WriteString(s)
+}
+
+func deltaReadString(data []byte, offset *int) (string, error) {
+	n, err := deltaReadUvarint(data, offset)
+	if err != nil {
+		return "", err
+	}
+	if uint64(*offset)+n > uint64(len(data)) {
+		return "", fmt.Errorf("%w: unexpected end of payload reading string", ErrInvalidFormat)
+	}
+	s := string(data[*offset : *offset+int(n)])
+	*offset += int(n)
+	return s, nil
+}
+
+func writeDeltaFloatCol(buf *bytes.Buffer, points []TrackPoint, get func(TrackPoint) float64, scale float64) {
+	var prev int64
+	for _, p := range points {
+		scaled := int64(math.Round(get(p) * scale))
+		deltaWriteSvarint(buf, scaled-prev)
+		prev = scaled
+	}
+}
+
+func readDeltaFloatCol(data []byte, offset *int, count int, scale float64) ([]float64, error) {
+	out := make([]float64, count)
+	var prev int64
+	for i := 0; i < count; i++ {
+		d, err := deltaReadSvarint(data, offset)
 		if err != nil {
-			return Track{}, invalidFormat("failed to parse GPX XML")
+			return nil, err
 		}
-
-		switch t := tok.(type) {
-		case xml.StartElement:
-			textBuf.Reset()
-			if !rootSeen {
-				rootSeen = true
-				if t.Name.Local != "gpx" {
-					return Track{}, invalidFormat("root XML element must be <gpx>")
-				}
-				for _, attr := range t.Attr {
-					if attr.Name.Local == "creator" {
-						track.Creator = attr.Value
-					}
-				}
-			}
-			if t.Name.Local == "trk" {
-				inTrk = true
-			} else if t.Name.Local == "trkpt" || t.Name.Local == "rtept" {
-				var latStr, lonStr string
-				for _, attr := range t.Attr {
-					if attr.Name.Local == "lat" {
-						latStr = attr.Value
-					} else if attr.Name.Local == "lon" {
-						lonStr = attr.Value
-					}
-				}
-				lat, errLat := strconv.ParseFloat(latStr, 64)
-				lon, errLon := strconv.ParseFloat(lonStr, 64)
-				if errLat == nil && errLon == nil {
-					currentPoint = &Point{Lat: lat, Lon: lon}
-				}
-			} else if t.Name.Local == "extensions" && currentPoint != nil {
-				inExtensions = true
-			}
-			stack = append(stack, t.Name)
-
-		case xml.CharData:
-			textBuf.Write(t)
-
-		case xml.EndElement:
-			text := strings.TrimSpace(textBuf.String())
-			textBuf.Reset()
-			if len(stack) > 0 {
-				stack = stack[:len(stack)-1]
-			}
-			if inTrk && currentPoint == nil && len(stack) > 0 && stack[len(stack)-1].Local == "trk" {
-				if track.Name == "" && t.Name.Local == "name" {
-					track.Name = text
-				} else if track.Type == "" && t.Name.Local == "type" {
-					track.Type = text
-				}
-			}
-			if currentPoint != nil {
-				if !inExtensions {
-					if t.Name.Local == "ele" && text != "" {
-						if v, err := strconv.ParseFloat(text, 64); err == nil {
-							currentPoint.Ele = &v
-						}
-					} else if t.Name.Local == "time" && text != "" {
-						if ts, ok := parseISOTime(text); ok {
-							currentPoint.Time = &ts
-						}
-					}
-				} else {
-					applySensor(t.Name, text, currentPoint)
-				}
-			}
-			if t.Name.Local == "extensions" {
-				inExtensions = false
-			} else if t.Name.Local == "trkpt" || t.Name.Local == "rtept" {
-				if currentPoint != nil {
-					track.Points = append(track.Points, *currentPoint)
-					currentPoint = nil
-				}
-			} else if t.Name.Local == "trk" {
-				inTrk = false
-			}
-		}
+		val := prev + d
+		prev = val
+		out[i] = float64(val) / scale
 	}
-
-	if !rootSeen {
-		return Track{}, invalidFormat("failed to parse GPX XML")
-	}
-
-	return track, nil
+	return out, nil
 }
 
-func parseISOTime(text string) (int64, bool) {
-	layouts := []string{time.RFC3339Nano, time.RFC3339}
-	for _, layout := range layouts {
-		if parsed, err := time.Parse(layout, text); err == nil {
-			return parsed.UTC().Unix(), true
+func writeOptionalFloatCol(buf *bytes.Buffer, points []TrackPoint, get func(TrackPoint) *float64, scale float64) {
+	bitmap := make([]byte, (len(points)+7)/8)
+	var deltas bytes.Buffer
+	var prev int64
+	for i, p := range points {
+		v := get(p)
+		if v == nil {
+			continue
 		}
+		bitmap[i>>3] |= 1 << (uint(i) & 7)
+		scaled := int64(math.Round(*v * scale))
+		deltaWriteSvarint(&deltas, scaled-prev)
+		prev = scaled
 	}
-	return 0, false
+	buf.Write(bitmap)
+	buf.Write(deltas.Bytes())
 }
 
-func applySensor(name xml.Name, text string, p *Point) {
-	if text == "" {
-		return
+func readOptionalFloatCol(data []byte, offset *int, count int, scale float64) ([]*float64, error) {
+	bitmapLen := (count + 7) / 8
+	if *offset+bitmapLen > len(data) {
+		return nil, fmt.Errorf("%w: unexpected end of payload reading presence bitmap", ErrInvalidFormat)
 	}
-	ns := name.Space
-	local := name.Local
-	if ns == garminTPX1 || ns == garminTPX2 {
-		switch local {
-		case "hr":
-			if v, err := strconv.ParseInt(text, 10, 64); err == nil {
-				p.HR = &v
-			}
-		case "cad":
-			if v, err := strconv.ParseInt(text, 10, 64); err == nil {
-				p.Cad = &v
-			}
-		case "atemp":
-			if v, err := strconv.ParseFloat(text, 64); err == nil {
-				p.ATemp = &v
-			}
+	bitmap := data[*offset : *offset+bitmapLen]
+	*offset += bitmapLen
+
+	out := make([]*float64, count)
+	var prev int64
+	for i := 0; i < count; i++ {
+		if bitmap[i>>3]&(1<<(uint(i)&7)) == 0 {
+			continue
 		}
-	} else if ns == garminPowerNS && local == "PowerInWatts" {
-		if v, err := strconv.ParseInt(text, 10, 64); err == nil {
-			p.Power = &v
+		d, err := deltaReadSvarint(data, offset)
+		if err != nil {
+			return nil, err
 		}
-	} else if ns == cluetrustNS {
-		switch local {
-		case "hr":
-			if v, err := strconv.ParseInt(text, 10, 64); err == nil {
-				p.HR = &v
-			}
-		case "cadence":
-			if v, err := strconv.ParseInt(text, 10, 64); err == nil {
-				p.Cad = &v
-			}
-		case "temp":
-			if v, err := strconv.ParseFloat(text, 64); err == nil {
-				p.ATemp = &v
-			}
-		}
-	} else if local == "power" {
-		if v, err := strconv.ParseInt(text, 10, 64); err == nil {
-			p.Power = &v
-		}
+		val := prev + d
+		prev = val
+		f := float64(val) / scale
+		out[i] = &f
 	}
+	return out, nil
 }
 
-func (d DeltaCodec) EncodeTrack(track Track, includeSensors bool) ([]byte, uint8) {
+func writeOptionalIntCol(buf *bytes.Buffer, points []TrackPoint, get func(TrackPoint) *int64) {
+	bitmap := make([]byte, (len(points)+7)/8)
+	var deltas bytes.Buffer
+	var prev int64
+	for i, p := range points {
+		v := get(p)
+		if v == nil {
+			continue
+		}
+		bitmap[i>>3] |= 1 << (uint(i) & 7)
+		deltaWriteSvarint(&deltas, *v-prev)
+		prev = *v
+	}
+	buf.Write(bitmap)
+	buf.Write(deltas.Bytes())
+}
+
+func readOptionalIntCol(data []byte, offset *int, count int) ([]*int64, error) {
+	bitmapLen := (count + 7) / 8
+	if *offset+bitmapLen > len(data) {
+		return nil, fmt.Errorf("%w: unexpected end of payload reading presence bitmap", ErrInvalidFormat)
+	}
+	bitmap := data[*offset : *offset+bitmapLen]
+	*offset += bitmapLen
+
+	out := make([]*int64, count)
+	var prev int64
+	for i := 0; i < count; i++ {
+		if bitmap[i>>3]&(1<<(uint(i)&7)) == 0 {
+			continue
+		}
+		d, err := deltaReadSvarint(data, offset)
+		if err != nil {
+			return nil, err
+		}
+		val := prev + d
+		prev = val
+		c := val
+		out[i] = &c
+	}
+	return out, nil
+}
+
+func EncodeTrack(track Track, opts Options) ([]byte, byte) {
+	points := track.Points
+	count := len(points)
+
 	hasEle := false
 	hasTime := false
-	hasSensors := false
+	hasHR := false
+	hasCad := false
+	hasPower := false
+	hasATemp := false
 
-	for _, p := range track.Points {
-		if p.Ele != nil {
+	keepHR := opts.IncludeSensors && !opts.StripExtensions && !opts.RemoveHeartRate
+	keepCad := opts.IncludeSensors && !opts.StripExtensions && !opts.RemoveCadence
+	keepPower := opts.IncludeSensors && !opts.StripExtensions && !opts.RemovePower
+	keepATemp := opts.IncludeSensors && !opts.StripExtensions && !opts.RemoveTemperature
+
+	for _, p := range points {
+		if opts.IncludeEle && p.Ele != nil {
 			hasEle = true
 		}
-		if p.Time != nil {
+		if opts.IncludeTime && p.Time != nil {
 			hasTime = true
 		}
-		if includeSensors && (p.HR != nil || p.Cad != nil || p.Power != nil || p.ATemp != nil) {
-			hasSensors = true
+		if keepHR && p.HR != nil {
+			hasHR = true
+		}
+		if keepCad && p.Cad != nil {
+			hasCad = true
+		}
+		if keepPower && p.Power != nil {
+			hasPower = true
+		}
+		if keepATemp && p.ATemp != nil {
+			hasATemp = true
 		}
 	}
 
-	flags := FlagDelta
+	hasSensors := hasHR || hasCad || hasPower || hasATemp
+
+	var flags byte = FlagDelta
 	if hasEle {
 		flags |= FlagEle
 	}
@@ -228,146 +252,139 @@ func (d DeltaCodec) EncodeTrack(track Track, includeSensors bool) ([]byte, uint8
 	}
 
 	var buf bytes.Buffer
-	encodeString(track.Creator, &buf)
-	encodeString(track.Name, &buf)
-	encodeString(track.Type, &buf)
-	encodeUnsigned(uint64(len(track.Points)), &buf)
+	deltaWriteUvarint(&buf, uint64(count))
+	deltaWriteString(&buf, track.Creator)
+	deltaWriteString(&buf, track.Name)
+	deltaWriteString(&buf, track.Type)
 
-	n := len(track.Points)
-	lats := make([]int64, n)
-	lons := make([]int64, n)
-	eles := make([]*int64, n)
-	times := make([]*int64, n)
-	hrs := make([]*int64, n)
-	cads := make([]*int64, n)
-	powers := make([]*int64, n)
-	atemps := make([]*int64, n)
+	writeDeltaFloatCol(&buf, points, func(p TrackPoint) float64 { return p.Lat }, coordScale)
+	writeDeltaFloatCol(&buf, points, func(p TrackPoint) float64 { return p.Lon }, coordScale)
 
-	for i, p := range track.Points {
-		lats[i] = int64(math.Round(p.Lat * latLonScale))
-		lons[i] = int64(math.Round(p.Lon * latLonScale))
-		if p.Ele != nil {
-			v := int64(math.Round(*p.Ele * eleScale))
-			eles[i] = &v
-		}
-		times[i] = p.Time
-		hrs[i] = p.HR
-		cads[i] = p.Cad
-		powers[i] = p.Power
-		if p.ATemp != nil {
-			v := int64(math.Round(*p.ATemp * tempScale))
-			atemps[i] = &v
-		}
-	}
-
-	encodeRequiredColumn(lats, &buf)
-	encodeRequiredColumn(lons, &buf)
 	if hasEle {
-		encodeOptionalColumn(eles, &buf)
+		writeOptionalFloatCol(&buf, points, func(p TrackPoint) *float64 { return p.Ele }, eleScale)
 	}
 	if hasTime {
-		encodeOptionalColumn(times, &buf)
+		writeOptionalIntCol(&buf, points, func(p TrackPoint) *int64 { return p.Time })
 	}
 	if hasSensors {
-		encodeOptionalColumn(hrs, &buf)
-		encodeOptionalColumn(cads, &buf)
-		encodeOptionalColumn(powers, &buf)
-		encodeOptionalColumn(atemps, &buf)
+		writeOptionalIntCol(&buf, points, func(p TrackPoint) *int64 {
+			if !hasHR {
+				return nil
+			}
+			return p.HR
+		})
+		writeOptionalIntCol(&buf, points, func(p TrackPoint) *int64 {
+			if !hasCad {
+				return nil
+			}
+			return p.Cad
+		})
+		writeOptionalIntCol(&buf, points, func(p TrackPoint) *int64 {
+			if !hasPower {
+				return nil
+			}
+			return p.Power
+		})
+		writeOptionalIntCol(&buf, points, func(p TrackPoint) *int64 {
+			if !hasATemp {
+				return nil
+			}
+			return p.ATemp
+		})
 	}
 
 	return buf.Bytes(), flags
 }
 
-func (d DeltaCodec) DecodeTrack(payload []byte, flags uint8) (Track, error) {
-	if (flags & FlagDelta) == 0 {
-		return Track{}, invalidFormat("missing delta flag in GPXM 2.0 header")
-	}
-
+func DecodeTrack(payload []byte, flags byte) (Track, error) {
 	offset := 0
-	creator, err := decodeString(payload, &offset)
+	countU64, err := deltaReadUvarint(payload, &offset)
 	if err != nil {
 		return Track{}, err
 	}
-	name, err := decodeString(payload, &offset)
-	if err != nil {
-		return Track{}, err
-	}
-	trackType, err := decodeString(payload, &offset)
-	if err != nil {
-		return Track{}, err
-	}
-	countU, err := decodeUnsigned(payload, &offset)
-	if err != nil {
-		return Track{}, err
-	}
-	count := int(countU)
+	count := int(countU64)
 
-	lats, err := decodeRequiredColumn(payload, &offset, count)
+	creator, err := deltaReadString(payload, &offset)
 	if err != nil {
 		return Track{}, err
 	}
-	lons, err := decodeRequiredColumn(payload, &offset, count)
+	name, err := deltaReadString(payload, &offset)
+	if err != nil {
+		return Track{}, err
+	}
+	trackType, err := deltaReadString(payload, &offset)
 	if err != nil {
 		return Track{}, err
 	}
 
-	hasEle := (flags & FlagEle) != 0
-	hasTime := (flags & FlagTime) != 0
-	hasSensors := (flags & FlagSensors) != 0
+	lats, err := readDeltaFloatCol(payload, &offset, count, coordScale)
+	if err != nil {
+		return Track{}, err
+	}
+	lons, err := readDeltaFloatCol(payload, &offset, count, coordScale)
+	if err != nil {
+		return Track{}, err
+	}
 
-	var eles, times, hrs, cads, powers, atemps []*int64
-	if hasEle {
-		if eles, err = decodeOptionalColumn(payload, &offset, count); err != nil {
+	var eles []*float64
+	if flags&FlagEle != 0 {
+		eles, err = readOptionalFloatCol(payload, &offset, count, eleScale)
+		if err != nil {
 			return Track{}, err
 		}
 	}
-	if hasTime {
-		if times, err = decodeOptionalColumn(payload, &offset, count); err != nil {
+
+	var times []*int64
+	if flags&FlagTime != 0 {
+		times, err = readOptionalIntCol(payload, &offset, count)
+		if err != nil {
 			return Track{}, err
 		}
 	}
-	if hasSensors {
-		if hrs, err = decodeOptionalColumn(payload, &offset, count); err != nil {
+
+	var hrs, cads, powers, atemps []*int64
+	if flags&FlagSensors != 0 {
+		hrs, err = readOptionalIntCol(payload, &offset, count)
+		if err != nil {
 			return Track{}, err
 		}
-		if cads, err = decodeOptionalColumn(payload, &offset, count); err != nil {
+		cads, err = readOptionalIntCol(payload, &offset, count)
+		if err != nil {
 			return Track{}, err
 		}
-		if powers, err = decodeOptionalColumn(payload, &offset, count); err != nil {
+		powers, err = readOptionalIntCol(payload, &offset, count)
+		if err != nil {
 			return Track{}, err
 		}
-		if atemps, err = decodeOptionalColumn(payload, &offset, count); err != nil {
+		atemps, err = readOptionalIntCol(payload, &offset, count)
+		if err != nil {
 			return Track{}, err
 		}
 	}
 
 	if offset != len(payload) {
-		return Track{}, invalidFormat("trailing bytes found in GPXM 2.0 delta payload")
+		return Track{}, fmt.Errorf("%w: trailing bytes detected in GPXM v2 payload", ErrInvalidFormat)
 	}
 
-	points := make([]Point, count)
+	points := make([]TrackPoint, count)
 	for i := 0; i < count; i++ {
-		p := Point{
-			Lat: float64(lats[i]) / latLonScale,
-			Lon: float64(lons[i]) / latLonScale,
+		pt := TrackPoint{
+			Lat: lats[i],
+			Lon: lons[i],
 		}
-		if hasEle && eles[i] != nil {
-			v := float64(*eles[i]) / eleScale
-			p.Ele = &v
+		if eles != nil {
+			pt.Ele = eles[i]
 		}
-		if hasTime {
-			p.Time = times[i]
+		if times != nil {
+			pt.Time = times[i]
 		}
-		if hasSensors {
-			p.HR = hrs[i]
-			p.Cad = cads[i]
-			p.Power = powers[i]
-			if atemps[i] != nil {
-				v := float64(*atemps[i]) / tempScale
-				p.ATemp = &v
-			}
+		if hrs != nil {
+			pt.HR = hrs[i]
+			pt.Cad = cads[i]
+			pt.Power = powers[i]
+			pt.ATemp = atemps[i]
 		}
-		points[i] = p
+		points[i] = pt
 	}
 
 	return Track{
@@ -378,67 +395,211 @@ func (d DeltaCodec) DecodeTrack(payload []byte, flags uint8) (Track, error) {
 	}, nil
 }
 
-func (d DeltaCodec) BuildGPXXML(track Track) []byte {
+func ParseGPX(data []byte) (Track, error) {
+	dec := xml.NewDecoder(bytes.NewReader(data))
+	var track Track
+	var sawRoot bool
+	var inTrk bool
+	var inTrkSeg bool
+	var inTrkPt bool
+	var inExt bool
+	var currentPt TrackPoint
+	var currentTag string
+	var textBuf strings.Builder
+
+	for {
+		tok, err := dec.Token()
+		if err == io.EOF {
+			break
+		}
+		if err != nil {
+			return Track{}, fmt.Errorf("%w: failed to parse GPX XML: %v", ErrInvalidFormat, err)
+		}
+
+		switch t := tok.(type) {
+		case xml.StartElement:
+			local := strings.ToLower(t.Name.Local)
+			if !sawRoot {
+				if local != "gpx" {
+					return Track{}, fmt.Errorf("%w: root XML element must be <gpx>", ErrInvalidFormat)
+				}
+				sawRoot = true
+				for _, attr := range t.Attr {
+					if strings.ToLower(attr.Name.Local) == "creator" {
+						track.Creator = attr.Value
+					}
+				}
+				continue
+			}
+
+			switch local {
+			case "trk":
+				inTrk = true
+			case "trkseg":
+				inTrkSeg = true
+			case "trkpt":
+				inTrkPt = true
+				currentPt = TrackPoint{}
+				for _, attr := range t.Attr {
+					switch strings.ToLower(attr.Name.Local) {
+					case "lat":
+						v, err := strconv.ParseFloat(strings.TrimSpace(attr.Value), 64)
+						if err != nil {
+							return Track{}, fmt.Errorf("%w: invalid lat attribute", ErrInvalidFormat)
+						}
+						currentPt.Lat = v
+					case "lon":
+						v, err := strconv.ParseFloat(strings.TrimSpace(attr.Value), 64)
+						if err != nil {
+							return Track{}, fmt.Errorf("%w: invalid lon attribute", ErrInvalidFormat)
+						}
+						currentPt.Lon = v
+					}
+				}
+			case "extensions":
+				if inTrkPt {
+					inExt = true
+				}
+			default:
+				currentTag = local
+				textBuf.Reset()
+			}
+
+		case xml.CharData:
+			if currentTag != "" {
+				textBuf.Write(t)
+			}
+
+		case xml.EndElement:
+			local := strings.ToLower(t.Name.Local)
+			val := strings.TrimSpace(textBuf.String())
+
+			if inTrkPt && local == currentTag && val != "" {
+				switch {
+				case !inExt && local == "ele":
+					if v, err := strconv.ParseFloat(val, 64); err == nil {
+						currentPt.Ele = &v
+					}
+				case !inExt && local == "time":
+					if ts, err := time.Parse(time.RFC3339, val); err == nil {
+						unix := ts.UTC().Unix()
+						currentPt.Time = &unix
+					} else if ts, err := time.Parse(time.RFC3339Nano, val); err == nil {
+						unix := ts.UTC().Unix()
+						currentPt.Time = &unix
+					}
+				case inExt && local == "hr":
+					if v, err := strconv.ParseFloat(val, 64); err == nil {
+						iv := int64(math.Round(v))
+						currentPt.HR = &iv
+					}
+				case inExt && (local == "cad" || local == "cadence"):
+					if v, err := strconv.ParseFloat(val, 64); err == nil {
+						iv := int64(math.Round(v))
+						currentPt.Cad = &iv
+					}
+				case inExt && (local == "power" || local == "powerinwatts"):
+					if v, err := strconv.ParseFloat(val, 64); err == nil {
+						iv := int64(math.Round(v))
+						currentPt.Power = &iv
+					}
+				case inExt && (local == "atemp" || local == "temp"):
+					if v, err := strconv.ParseFloat(val, 64); err == nil {
+						iv := int64(math.Round(v))
+						currentPt.ATemp = &iv
+					}
+				}
+			} else if inTrk && !inTrkSeg && !inTrkPt && local == currentTag && val != "" {
+				if local == "name" && track.Name == "" {
+					track.Name = val
+				} else if local == "type" && track.Type == "" {
+					track.Type = val
+				}
+			}
+
+			switch local {
+			case "extensions":
+				inExt = false
+			case "trkpt":
+				if inTrkPt {
+					track.Points = append(track.Points, currentPt)
+					inTrkPt = false
+					inExt = false
+				}
+			case "trkseg":
+				inTrkSeg = false
+			case "trk":
+				inTrk = false
+			}
+			if local == currentTag {
+				currentTag = ""
+				textBuf.Reset()
+			}
+		}
+	}
+
+	if !sawRoot {
+		return Track{}, fmt.Errorf("%w: empty GPX XML document", ErrInvalidFormat)
+	}
+	return track, nil
+}
+
+func BuildGPXXML(track Track) []byte {
+	var buf strings.Builder
 	creator := track.Creator
 	if creator == "" {
-		creator = "GPXM 2.0"
+		creator = "GPXM"
 	}
 
-	hasTPX := false
-	hasPower := false
-	for _, p := range track.Points {
-		if p.HR != nil || p.Cad != nil || p.ATemp != nil {
-			hasTPX = true
-		}
-		if p.Power != nil {
-			hasPower = true
-		}
-	}
-
-	var buf bytes.Buffer
 	buf.WriteString("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n")
-	fmt.Fprintf(&buf, "<gpx version=\"1.1\" creator=\"%s\" xmlns=\"http://www.topografix.com/GPX/1/1\"", escapeXMLAttr(creator))
-	if hasTPX {
-		buf.WriteString(" xmlns:gpxtpx=\"http://www.garmin.com/xmlschemas/TrackPointExtension/v1\"")
-	}
-	if hasPower {
-		buf.WriteString(" xmlns:pwr=\"http://www.garmin.com/xmlschemas/PowerExtension/v1\"")
-	}
-	buf.WriteString(">\n  <trk>\n")
+	buf.WriteString("<gpx version=\"1.1\" creator=\"")
+	_ = xml.EscapeText(&buf, []byte(creator))
+	buf.WriteString("\" xmlns=\"http://www.topografix.com/GPX/1/1\" xmlns:gpxtpx=\"http://www.garmin.com/xmlschemas/TrackPointExtension/v1\">\n")
+	buf.WriteString("  <trk>\n")
 	if track.Name != "" {
-		fmt.Fprintf(&buf, "    <name>%s</name>\n", escapeXMLText(track.Name))
+		buf.WriteString("    <name>")
+		_ = xml.EscapeText(&buf, []byte(track.Name))
+		buf.WriteString("</name>\n")
 	}
 	if track.Type != "" {
-		fmt.Fprintf(&buf, "    <type>%s</type>\n", escapeXMLText(track.Type))
+		buf.WriteString("    <type>")
+		_ = xml.EscapeText(&buf, []byte(track.Type))
+		buf.WriteString("</type>\n")
 	}
 	buf.WriteString("    <trkseg>\n")
 
-	for _, p := range track.Points {
-		fmt.Fprintf(&buf, "      <trkpt lat=\"%.7f\" lon=\"%.7f\">\n", p.Lat, p.Lon)
-		if p.Ele != nil {
-			fmt.Fprintf(&buf, "        <ele>%.1f</ele>\n", *p.Ele)
+	for _, pt := range track.Points {
+		hasSensors := pt.HR != nil || pt.Cad != nil || pt.Power != nil || pt.ATemp != nil
+		if pt.Ele == nil && pt.Time == nil && !hasSensors {
+			fmt.Fprintf(&buf, "      <trkpt lat=\"%.7f\" lon=\"%.7f\"/>\n", pt.Lat, pt.Lon)
+			continue
 		}
-		if p.Time != nil {
-			fmt.Fprintf(&buf, "        <time>%s</time>\n", time.Unix(*p.Time, 0).UTC().Format("2006-01-02T15:04:05Z"))
+
+		fmt.Fprintf(&buf, "      <trkpt lat=\"%.7f\" lon=\"%.7f\">\n", pt.Lat, pt.Lon)
+		if pt.Ele != nil {
+			eleStr := strings.TrimRight(strings.TrimRight(fmt.Sprintf("%.2f", *pt.Ele), "0"), ".")
+			fmt.Fprintf(&buf, "        <ele>%s</ele>\n", eleStr)
 		}
-		pointHasTPX := p.HR != nil || p.Cad != nil || p.ATemp != nil
-		if pointHasTPX || p.Power != nil {
+		if pt.Time != nil {
+			fmt.Fprintf(&buf, "        <time>%s</time>\n", time.Unix(*pt.Time, 0).UTC().Format(time.RFC3339))
+		}
+		if hasSensors {
 			buf.WriteString("        <extensions>\n")
-			if pointHasTPX {
+			if pt.Power != nil {
+				fmt.Fprintf(&buf, "          <power>%d</power>\n", *pt.Power)
+			}
+			if pt.HR != nil || pt.Cad != nil || pt.ATemp != nil {
 				buf.WriteString("          <gpxtpx:TrackPointExtension>\n")
-				if p.ATemp != nil {
-					fmt.Fprintf(&buf, "            <gpxtpx:atemp>%.1f</gpxtpx:atemp>\n", *p.ATemp)
+				if pt.HR != nil {
+					fmt.Fprintf(&buf, "            <gpxtpx:hr>%d</gpxtpx:hr>\n", *pt.HR)
 				}
-				if p.HR != nil {
-					fmt.Fprintf(&buf, "            <gpxtpx:hr>%d</gpxtpx:hr>\n", *p.HR)
+				if pt.Cad != nil {
+					fmt.Fprintf(&buf, "            <gpxtpx:cad>%d</gpxtpx:cad>\n", *pt.Cad)
 				}
-				if p.Cad != nil {
-					fmt.Fprintf(&buf, "            <gpxtpx:cad>%d</gpxtpx:cad>\n", *p.Cad)
+				if pt.ATemp != nil {
+					fmt.Fprintf(&buf, "            <gpxtpx:atemp>%d</gpxtpx:atemp>\n", *pt.ATemp)
 				}
 				buf.WriteString("          </gpxtpx:TrackPointExtension>\n")
-			}
-			if p.Power != nil {
-				fmt.Fprintf(&buf, "          <pwr:PowerInWatts>%d</pwr:PowerInWatts>\n", *p.Power)
 			}
 			buf.WriteString("        </extensions>\n")
 		}
@@ -446,90 +607,5 @@ func (d DeltaCodec) BuildGPXXML(track Track) []byte {
 	}
 
 	buf.WriteString("    </trkseg>\n  </trk>\n</gpx>\n")
-	return buf.Bytes()
-}
-
-func encodeRequiredColumn(values []int64, buf *bytes.Buffer) {
-	var prev int64
-	for _, v := range values {
-		encodeSigned(v-prev, buf)
-		prev = v
-	}
-}
-
-func decodeRequiredColumn(data []byte, offset *int, count int) ([]int64, error) {
-	values := make([]int64, count)
-	var prev int64
-	for i := 0; i < count; i++ {
-		delta, err := decodeSigned(data, offset)
-		if err != nil {
-			return nil, err
-		}
-		cur := prev + delta
-		values[i] = cur
-		prev = cur
-	}
-	return values, nil
-}
-
-func encodeOptionalColumn(values []*int64, buf *bytes.Buffer) {
-	bitmapLen := (len(values) + 7) / 8
-	bitmap := make([]byte, bitmapLen)
-	for i, v := range values {
-		if v != nil {
-			bitmap[i>>3] |= 1 << (uint(i) & 7)
-		}
-	}
-	buf.Write(bitmap)
-	var prev int64
-	for _, v := range values {
-		if v == nil {
-			continue
-		}
-		encodeSigned(*v-prev, buf)
-		prev = *v
-	}
-}
-
-func decodeOptionalColumn(data []byte, offset *int, count int) ([]*int64, error) {
-	bitmapLen := (count + 7) / 8
-	if *offset+bitmapLen > len(data) {
-		return nil, invalidFormat("unexpected end of column bitmap")
-	}
-	bitmap := data[*offset : *offset+bitmapLen]
-	*offset += bitmapLen
-
-	values := make([]*int64, count)
-	var prev int64
-	for i := 0; i < count; i++ {
-		if (bitmap[i>>3] & (1 << (uint(i) & 7))) == 0 {
-			continue
-		}
-		delta, err := decodeSigned(data, offset)
-		if err != nil {
-			return nil, err
-		}
-		cur := prev + delta
-		val := cur
-		values[i] = &val
-		prev = cur
-	}
-	return values, nil
-}
-
-func escapeXMLText(s string) string {
-	var buf bytes.Buffer
-	_ = xml.EscapeText(&buf, []byte(s))
-	return buf.String()
-}
-
-func escapeXMLAttr(s string) string {
-	r := strings.NewReplacer(
-		"&", "&amp;",
-		"<", "&lt;",
-		">", "&gt;",
-		"\"", "&quot;",
-		"'", "&apos;",
-	)
-	return r.Replace(s)
+	return []byte(buf.String())
 }

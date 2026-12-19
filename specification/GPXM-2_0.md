@@ -40,13 +40,13 @@ Total header size: **18 bytes**.
 
 - Method: Raw DEFLATE (RFC 1951) without zlib or gzip wrappers.
 - Default compression level: `6` (valid range: `0`–`9`).
-- Compression mappings:
+- Standard-library / minimal-dependency mappings:
   - **PHP:** `gzdeflate()` / `gzinflate()`
   - **JavaScript:** `CompressionStream('deflate-raw')` / `DecompressionStream('deflate-raw')` (uses the runtime engine's default level; no level parameter is exposed by the Web API)
   - **Python:** `zlib.compressobj(level, zlib.DEFLATED, -zlib.MAX_WBITS)` / `zlib.decompressobj(-zlib.MAX_WBITS)`
   - **Dart:** `ZLibEncoder(raw: true, level: level)` / `ZLibDecoder(raw: true)`
   - **Go:** `compress/flate` (`flate.NewWriter()` / `flate.NewReader()`)
-  - **Rust:** `flate2` (`DeflateEncoder` / `DeflateDecoder`, raw DEFLATE)
+  - **Rust:** `miniz_oxide` (`deflate::compress_to_vec()` / `inflate::decompress_to_vec_with_limit()`)
 
 ## GPXM 1.0 Payload & Optional Cleaning
 
@@ -104,11 +104,36 @@ Each optional column consists of:
 1. **Presence Bitmap:** `floor((N + 7) / 8)` bytes, LSB-first. Bit `(i & 7)` of byte `(i >> 3)` is `1` if point `i` has a value, or `0` if null/missing.
 2. **Values:** One delta-encoded `svarint` (`value - prev`) for each point where the presence bit is `1`, starting from `prev = 0`. Missing points (`0` bits) are skipped and do not update `prev`.
 
+### Column & Sensor Filtering Options
+
+Encoders SHOULD support granular filtering when encoding or upgrading to GPXM 2.0:
+
+- `minimal` (`--minimal`): Omits elevation, timestamps, and all sensor columns (`FLAG_ELE = 0`, `FLAG_TIME = 0`, `FLAG_SENSORS = 0`).
+- `no-ele` (`--no-ele`) / `no-time` (`--no-time`): Omits `ele` or `time` independently.
+- `with-sensors` (`--with-sensors`): Includes all available sensor columns (`hr`, `cad`, `power`, `atemp`).
+- `keep-sensors` (`--keep-sensors <list>`): Keeps only the specified sensor targets (`hr`, `cad`, `power`, `atemp`).
+- `remove` (`--remove <list>`): Selectively excludes `hr`, `cad`, `power`, `atemp`, `ele`, or `time`.
+
+Flag clearing rules:
+- If an optional column (`ele` or `time`) is excluded or contains no values across all points, its flag bit MUST be `0` and the column omitted from the payload.
+- If no enabled sensor column contains any value, `FLAG_SENSORS` (`0x08`) MUST be `0` and all four sensor columns omitted.
+- If `FLAG_SENSORS` is `1` while one or more individual sensor columns are disabled or empty, those columns are still written in order with an all-zero presence bitmap and zero delta values.
+
 ### Reconstruction
 
 - GPXM 2.0 is **numerically lossless** within the fixed-point scales above, but does **not** preserve original XML formatting, comments, or arbitrary vendor tags outside the supported columns.
 - Decoders reconstructing GPX XML output valid GPX 1.1 (`<trk>`, `<trkseg>`, `<trkpt>`) and emit Garmin `gpxtpx:TrackPointExtension` / `pwr:PowerInWatts` blocks when sensor values are present.
 - `Original Size` and `Checksum` are computed over the uncompressed binary delta payload.
+
+## Recommended Library & CLI Capabilities
+
+Implementations SHOULD provide consistent operations across languages:
+
+- **Core operations:** `encode`, `encode_v2`, `decode`, `inspect`, `verify`, `upgrade` (1.0 → 2.0), and `stats`.
+- **Track statistics (`stats`):** Version, flags, byte sizes, CRC-32, metadata (`creator`, `name`, `type`), point count, Haversine distance (`km`), bounding box, elevation (`min`, `max`, `gain`, `loss`), time (`start`, `end`, `durationSeconds`), and per-sensor summary (`min`, `max`, `avg`). Supports structured JSON output (`--json`).
+- **Version reporting (`version` / `--version` / `-V`):** Package name, version, implementation identifier, runtime/target info, and supported format versions (`1.0`, `2.0`). Supports structured JSON output (`--json`).
+- **Exports:** GeoJSON, Encoded Polyline, and CSV.
+- **Batch processing (CLI):** Directory input support for `encode`, `compress`, `upgrade`, `decode`, `export`, and `verify` with `-r` / `--recursive` and `--overwrite`, skipping existing output files by default and printing a processed/skipped/failed/byte-savings summary.
 
 ## Integrity and Security Verification
 
