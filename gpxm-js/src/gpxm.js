@@ -34,12 +34,12 @@ export class GPXM {
   }
 
   async verify(gpxmData) {
-    const [header] = await this.decoder.decodeRaw(gpxmData);
+    const { header } = await this.decoder.decodeRaw(gpxmData);
     return header;
   }
 
   async upgrade(gpxmData, level = Encoder.DEFAULT_LEVEL, options = false) {
-    const [header, payload] = await this.decoder.decodeRaw(gpxmData);
+    const { header, payload } = await this.decoder.decodeRaw(gpxmData);
     if (header.version === HEADER_VERSION_2) {
       return gpxmData instanceof Uint8Array ? gpxmData : new Uint8Array(gpxmData);
     }
@@ -47,7 +47,7 @@ export class GPXM {
   }
 
   async stats(gpxmData) {
-    const [header] = await this.decoder.decodeRaw(gpxmData);
+    const { header } = await this.decoder.decodeRaw(gpxmData);
     const track = await this.decoder.decodeTrack(gpxmData);
     const points = track.points || [];
     const count = points.length;
